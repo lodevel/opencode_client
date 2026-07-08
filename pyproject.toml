@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "opencode_client"
+version = "0.1.0"
+description = "Qt-free, host-agnostic OpenCode LLM client (shared by the desktop editor and the web plugin)"
+requires-python = ">=3.10"
+dependencies = ["requests>=2.28"]
+
+[tool.setuptools.packages.find]
+include = ["opencode_client*"]
