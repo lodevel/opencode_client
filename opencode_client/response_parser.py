@@ -64,18 +64,32 @@ class ResponseParser:
         json_content = self._extract_json(raw_response)
         
         if json_content is None:
-            # No valid JSON found - treat entire response as assistant message
+            # The model answered in prose instead of the contract — a refusal, a
+            # clarifying question, a plain answer. ITS OWN WORDS are what debug
+            # this; "No valid JSON found in response" throws them away, and the
+            # host surfaces error_message in preference to assistant_message, so
+            # a generic string here hides the only useful thing we were sent.
+            # Uncapped for the same reason: truncating the message defeats it.
             response.success = False
-            response.error_message = "No valid JSON found in response"
-            response.assistant_message = self._extract_text_message(raw_response)
+            if raw_response.strip():
+                response.assistant_message = self._extract_text_message(raw_response, limit=None)
+                response.error_message = response.assistant_message
+            else:
+                response.error_message = "The model returned an empty response."
             return response
-        
+
         try:
             data = json.loads(json_content)
         except json.JSONDecodeError as e:
+            # Here the decode error IS information (it carries the position), but
+            # so is the payload that failed to parse — keep both, error first.
             response.success = False
-            response.error_message = f"Invalid JSON: {e}"
-            response.assistant_message = self._extract_text_message(raw_response)
+            response.assistant_message = self._extract_text_message(raw_response, limit=None)
+            response.error_message = (
+                f"Invalid JSON: {e}\n\n{response.assistant_message}"
+                if response.assistant_message
+                else f"Invalid JSON: {e}"
+            )
             return response
         
         # Parse the response data
@@ -273,6 +287,28 @@ class ResponseParser:
         expected_task: Optional[LLMTask]
     ) -> LLMResponse:
         """Parse the JSON data into response object."""
+        # A payload can parse as JSON and still ignore the contract completely — a
+        # bare string, a list, or an object carrying none of the keys below. That
+        # is an error, not a silent success: every field here is read with a
+        # .get() default, so an unrecognised shape used to arrive as a BLANK
+        # result with nothing to debug, and a non-dict raised AttributeError.
+        # Conservative on purpose — ONE recognised key is enough, so a partial
+        # but genuine reply still succeeds.
+        known = (
+            "assistant_message", "strict_mode", "task",
+            "validation", "proposals", "session_delta",
+        )
+        if not isinstance(data, dict) or not any(k in data for k in known):
+            response.success = False
+            response.assistant_message = self._extract_text_message(
+                response.raw_response, limit=None
+            )
+            response.error_message = (
+                "The reply is valid JSON but does not follow the response contract "
+                f"(none of: {', '.join(known)}).\n\n{response.assistant_message}"
+            ).strip()
+            return response
+
         response.success = True
         
         # Basic fields

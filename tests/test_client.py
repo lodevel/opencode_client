@@ -23,6 +23,7 @@ from opencode_client.client import (
 )
 from opencode_client.backend_base import LLMRequest, LLMTask
 from opencode_client.lifecycle import RemoteServerLifecycle
+from opencode_client.response_parser import ResponseParser
 
 
 class _MockOpenCode(BaseHTTPRequestHandler):
@@ -200,3 +201,53 @@ class TestErrorEnvelope:
         resp = self._send(mock_server, _TEXT_REPLY)
         assert resp.success is True
         assert resp.assistant_message.strip() == "hello from the model"
+
+
+class TestProseInsteadOfContractJson:
+    """A reply carrying no contract JSON is still a failure, but the model's own
+    words are what debug it — a generic parse complaint throws them away, and the
+    host prefers ``error_message`` over ``assistant_message`` when it reports."""
+
+    def _parse(self, raw):
+        return ResponseParser().parse(raw, None)
+
+    def test_the_models_own_words_are_surfaced_not_a_generic_complaint(self):
+        resp = self._parse("I cannot classify U12 without the BOM's FUNCTION column.")
+        assert resp.success is False
+        assert "FUNCTION column" in resp.error_message
+        assert "No valid JSON" not in resp.error_message
+
+    def test_a_long_reply_is_not_truncated(self):
+        """The old 500-char cap cut off the one thing worth reading."""
+        resp = self._parse("because " * 200)
+        assert len(resp.error_message) > 500
+        assert resp.error_message.strip().endswith("because")
+
+    def test_an_empty_reply_still_says_something(self):
+        resp = self._parse("")
+        assert resp.success is False
+        assert resp.error_message == "The model returned an empty response."
+
+    def test_json_that_ignores_the_contract_is_an_error_not_a_blank_success(self):
+        """Every field is read with a .get() default, so an unrecognised shape
+        used to arrive as a success with empty fields and nothing to debug."""
+        resp = self._parse('{"unexpected": "shape", "note": "I answered my own way"}')
+        assert resp.success is False
+        assert "does not follow the response contract" in resp.error_message
+        assert "I answered my own way" in resp.error_message
+
+    @pytest.mark.parametrize("raw", ["[1, 2, 3]", '"just a string"'])
+    def test_json_that_is_not_even_an_object_is_an_error(self, raw):
+        """A list or a bare string parses as JSON but is not the contract, and
+        `data.get()` would have raised on it. Which branch rejects it is an
+        implementation detail — what must hold is that it fails and that the
+        payload is shown, so the assertion pins the outcome, not the route."""
+        resp = self._parse(raw)
+        assert resp.success is False
+        assert raw in resp.error_message
+
+    def test_a_partial_but_genuine_reply_still_succeeds(self):
+        """One recognised key is enough — the check must not reject real replies."""
+        resp = self._parse('{"assistant_message": "done"}')
+        assert resp.success is True
+        assert resp.assistant_message == "done"
