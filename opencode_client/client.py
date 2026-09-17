@@ -1032,25 +1032,36 @@ class OpenCodeBackend(LLMBackend):
                     raw_response="",
                 )
             
-            # Check for context length exceeded error
+            # Error envelope: OpenCode answers HTTP 200 and carries a model or
+            # provider failure in info.error (the upstream status rides inside
+            # error.data). EVERY truthy envelope is a failure -- the plain-text
+            # parse path sets success=True unconditionally, so anything not
+            # caught here reaches the user rendered as the assistant's reply.
+            # A benign "error": null must NOT trip this, hence the truthy check.
             try:
                 response_data = json.loads(raw_response)
-                if "info" in response_data and "error" in response_data["info"]:
-                    error_info = response_data["info"]["error"]
-                    if error_info.get("name") == "UnknownError" and "data" in error_info:
-                        error_data_str = error_info.get("data", {}).get("message", "")
-                        if "context_length_exceeded" in error_data_str:
-                            log.warning("Context length exceeded error detected")
-                            return LLMResponse(
-                                success=False,
-                                error_message="Context length exceeded",
-                                context_exceeded=True,
-                                raw_response=raw_response,
-                                session_rehydrated=rehydrated,
-                            )
-            except (json.JSONDecodeError, KeyError) as e:
-                # Not a context error, continue normal parsing
-                log.debug(f"Context-error probe did not match ({type(e).__name__}); continuing normal parsing")
+                info = response_data.get("info") or {}
+                error_info = info.get("error") or {}
+                if error_info:
+                    error_data = error_info.get("data") or {}
+                    message = str(error_data.get("message") or "").strip()
+                    name = str(error_info.get("name") or "Error")
+                    context_exceeded = "context_length_exceeded" in message
+                    if context_exceeded:
+                        log.warning("Context length exceeded error detected")
+                        message = "Context length exceeded"
+                    else:
+                        log.warning(f"OpenCode returned an error envelope: {name}: {message}")
+                    return LLMResponse(
+                        success=False,
+                        error_message=message or f"{name} (no message)",
+                        context_exceeded=context_exceeded,
+                        raw_response=raw_response,
+                        session_rehydrated=rehydrated,
+                    )
+            except (json.JSONDecodeError, KeyError, AttributeError) as e:
+                # Not an error envelope, continue normal parsing
+                log.debug(f"Error-envelope probe did not match ({type(e).__name__}); continuing normal parsing")
             
             log.debug(f"Raw response preview: {raw_response[:200]}")
             

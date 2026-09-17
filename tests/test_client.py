@@ -21,6 +21,7 @@ from opencode_client.client import (
     OpenCodeConfig,
     resolve_context_window,
 )
+from opencode_client.backend_base import LLMRequest, LLMTask
 from opencode_client.lifecycle import RemoteServerLifecycle
 
 
@@ -28,6 +29,8 @@ class _MockOpenCode(BaseHTTPRequestHandler):
     """Minimal opencode server: /config, /config/providers, POST /session."""
 
     sessions_created = 0
+    # Body a test wants POST /session/<id>/message to answer with (always 200).
+    message_reply = None
 
     def log_message(self, *a):  # silence
         pass
@@ -59,6 +62,10 @@ class _MockOpenCode(BaseHTTPRequestHandler):
         if self.path == "/session":
             type(self).sessions_created += 1
             self._json(200, {"id": f"sess-{type(self).sessions_created}"})
+        elif self.path.endswith("/message") and type(self).message_reply is not None:
+            # OpenCode answers 200 even when the model/provider refused; the
+            # failure rides in info.error, not in the HTTP status.
+            self._json(200, type(self).message_reply)
         else:
             self._json(404, {"name": "NotFoundError"})
 
@@ -66,6 +73,7 @@ class _MockOpenCode(BaseHTTPRequestHandler):
 @pytest.fixture()
 def mock_server():
     _MockOpenCode.sessions_created = 0
+    _MockOpenCode.message_reply = None
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockOpenCode)
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
@@ -141,3 +149,54 @@ class TestResolveContextWindow:
     def test_malformed_returns_none(self):
         assert resolve_context_window(None, None) is None
         assert resolve_context_window("noslash", {}) is None
+
+
+_ERROR_ENVELOPE = {
+    "info": {
+        "error": {
+            "name": "APIError",
+            "data": {
+                "message": (
+                    "The 'gpt-5.4' model is not supported when using Codex "
+                    "with a ChatGPT account."
+                ),
+                "statusCode": 400,
+            },
+        },
+    },
+    "parts": [],
+}
+
+_TEXT_REPLY = {
+    "info": {"error": None},
+    "parts": [{"type": "text", "text": "hello from the model"}],
+}
+
+
+class TestErrorEnvelope:
+    """OpenCode answers HTTP 200 and carries a model/provider failure in
+    ``info.error``. The plain-text (skill-chat) parse path sets success=True
+    unconditionally and the text fallback returns the WHOLE envelope, so an
+    uncaught error is rendered to the user as the assistant's own reply."""
+
+    def _send(self, url, reply):
+        _MockOpenCode.message_reply = reply
+        backend = _backend(url)
+        assert backend.start() is True
+        return backend.send_request(
+            LLMRequest(task=LLMTask.AD_HOC_CHAT, raw_prompt="classify this IC")
+        )
+
+    def test_error_envelope_at_http_200_is_a_failure(self, mock_server):
+        resp = self._send(mock_server, _ERROR_ENVELOPE)
+        assert resp.success is False
+        assert "not supported" in resp.error_message
+        # The envelope must never reach the chat pane as the model's answer.
+        assert "parts" not in resp.assistant_message
+        assert "statusCode" not in resp.assistant_message
+
+    def test_null_error_with_a_text_part_still_succeeds(self, mock_server):
+        # The guard is on a TRUTHY error: "error": null is a normal reply.
+        resp = self._send(mock_server, _TEXT_REPLY)
+        assert resp.success is True
+        assert resp.assistant_message.strip() == "hello from the model"
