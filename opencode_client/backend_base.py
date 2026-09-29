@@ -192,6 +192,10 @@ class LLMRequest:
     # the model gets NO project-data access unless the user explicitly opts in.
     project_tools_enabled: bool = False
 
+    # One complete board snapshot, requested lazily by the Text chat. This
+    # gate is independent of the wizard's fine-grained project-data tools.
+    board_context_enabled: bool = False
+
     # When True, exposes the run_skill recursion tool (skill-invokes-skill)
     # for THIS request. Set True only when the active skill declares ``run_skill``
     # in its SKILL.md ``mcp_tools``. Off by default: recursion is opt-in.

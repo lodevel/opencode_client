@@ -939,6 +939,8 @@ class OpenCodeBackend(LLMBackend):
             "project_tools_netlist": request.project_tools_enabled,
             "project_tools_get_bom": request.project_tools_enabled,
             "project_tools_list_test_points": request.project_tools_enabled,
+            # Text chat opts into one complete snapshot, not per-pin queries.
+            "project_tools_board_context": request.board_context_enabled,
             # run_skill (infra): the recursion tool, gated by ONE per-request bool
             # (True only for a skill declaring `mcp_tools: [run_skill]`). A literal
             # key here is authoritative -- the setdefault loop below cannot clobber it.

@@ -73,6 +73,8 @@ def build_project_tools_mcp_block(
     venv_python_win: str,
     mcp_script_win: str,
     odb_tgz_win: str,
+    *,
+    project_root_win: str = "",
 ) -> dict:
     """Return the ``mcp`` entry for the ``project_tools`` local server.
 
@@ -80,6 +82,9 @@ def build_project_tools_mcp_block(
     translated to its ``/mnt/c`` WSL path (OpenCode runs in WSL); the script and
     ``--odb-tgz`` value stay as Windows paths (argv for the Windows python). The
     server exposes the project-data tools (netlist/BOM/components) the LLM PULLs.
+    A project root lets the server resolve the current board at each request;
+    otherwise the supplied archive is used directly. The root stays a Windows
+    argv value, just like the archive.
     Merge the returned dict into the master opencode.json's ``mcp`` object.
     """
     return {
@@ -90,7 +95,7 @@ def build_project_tools_mcp_block(
                 mcp_script_win,
                 "--odb-tgz",
                 odb_tgz_win,
-            ],
+            ] + (["--project-root", project_root_win] if project_root_win else []),
             "enabled": True,
         }
     }
