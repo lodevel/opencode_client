@@ -79,9 +79,9 @@ real `opencode` binary required.
 
 ## Consumers
 
-- **Desktop** — `test_procedure_generation_helper/workflow_editor/llm/` re-exports
-  these types and injects a WSL `SubprocessServerLifecycle`. See that repo's
-  `docs/plans/opencode_client_migration.md`.
+- **Desktop** — Procedo Studio's `procedo/studio/llm/` (repo
+  `test_procedure_generation_helper`) re-exports these types and injects a WSL
+  `SubprocessServerLifecycle`.
 - **Web** — `trackersite` `submodules/test_framework` `backend_mode == "opencode"`
   (`WebOpenCodeBackend`) attaches to a configured URL or spawns one native server
   per project via a `ServerPool`.
