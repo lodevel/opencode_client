@@ -4,6 +4,8 @@ OpenCode Backend - LLM backend using WSL OpenCode CLI.
 Uses a persistent OpenCode server for faster responses.
 """
 
+import base64
+import mimetypes
 import os
 import subprocess
 import threading
@@ -123,6 +125,16 @@ class OpenCodeConfig:
     @property
     def server_url(self) -> str:
         return f"http://{self.server_hostname}:{self.server_port}"
+
+
+def _file_part(path: Path) -> dict:
+    """The opencode message part sending the file at *path* as it is, inline (a data URL:
+    the server needs no access to the path, a share or a remote server alike)."""
+    path = Path(path)
+    mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    data = base64.b64encode(path.read_bytes()).decode("ascii")
+    return {"type": "file", "mime": mime, "url": f"data:{mime};base64,{data}",
+            "filename": path.name}
 
 
 class OpenCodeBackend(LLMBackend):
@@ -870,7 +882,8 @@ class OpenCodeBackend(LLMBackend):
         Single source for the per-request overrides (model + web tools) so the
         streaming and sync send paths can never drift apart.
         """
-        body = {"parts": [{"type": "text", "text": prompt}]}
+        body = {"parts": [{"type": "text", "text": prompt},
+                          *(_file_part(path) for path in request.attachments)]}
 
         # Optional per-request model override (blank = OpenCode auto-picks a
         # supported model from its launch config — the reliable default).

@@ -45,13 +45,16 @@ def build_pdf_tools_mcp_block(
     mcp_script_win: str,
     documents_dir_win: str,
     rules_dir_win: str,
+    *,
+    project_rules_dir_win: str = "",
 ) -> dict:
     """Return the ``mcp`` entry for the ``pdf_tools`` local server.
 
     ``command[0]`` is the python translated to its ``/mnt/c`` WSL path (OpenCode
-    runs in WSL); the script, ``--documents-dir`` (datasheets) and ``--rules-dir``
-    (procedure grammar) values stay as Windows paths (argv for the Windows
-    python). Merge the returned dict into the master opencode.json's ``mcp`` object.
+    runs in WSL); the script, ``--documents-dir`` (datasheets), ``--rules-dir``
+    (procedure grammar) and, with a project, ``--project-rules-dir`` (its own rule
+    documents) values stay as Windows paths (argv for the Windows python). Merge
+    the returned dict into the master opencode.json's ``mcp`` object.
     """
     return {
         "pdf_tools": {
@@ -63,7 +66,8 @@ def build_pdf_tools_mcp_block(
                 documents_dir_win,
                 "--rules-dir",
                 rules_dir_win,
-            ],
+            ] + (["--project-rules-dir", project_rules_dir_win]
+                 if project_rules_dir_win else []),
             "enabled": True,
         }
     }

@@ -147,6 +147,10 @@ class LLMRequest:
     # Rules content
     rules_content: Optional[str] = None
     include_rules: bool = True  # Whether to include rules in prompt
+
+    # Files sent as they are, as file parts after the prompt (a project's PDF rule
+    # documents). opencode itself tells a model that cannot read one so.
+    attachments: list[Path] = field(default_factory=list)
     
     # Session summary
     session_summary: str = ""
