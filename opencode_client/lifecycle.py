@@ -3,19 +3,17 @@ one LLM client while owning their own server management.
 
 The reusable :class:`~opencode_client.client.OpenCodeBackend` only ever talks to
 a *URL*; it never spawns anything. HOW an ``opencode serve`` process comes to
-exist behind that URL is a :class:`ServerLifecycle` — one interface, two (really
-one) implementations:
+exist behind that URL is a :class:`ServerLifecycle`:
 
-* **Desktop (Windows):** ``opencode`` lives inside WSL, so the spawn command is
-  ``wsl.exe opencode serve …`` — i.e. a subprocess with the command prefix
-  ``["wsl"]``.
-* **Web (Linux):** ``opencode`` runs natively, so the prefix is empty and the
-  command is just ``opencode serve …``.
+* :class:`SubprocessServerLifecycle` spawns it as a child process (a native
+  ``opencode serve …``, e.g. on a Linux web server). Its ``stop`` ends that child,
+  so the child must BE the server: through a relay such as ``wsl.exe`` the server
+  can outlive it. The Windows desktop runs ``opencode`` inside WSL and so spawns
+  and stops it with its own server manager (by the server's Linux pid) instead.
+* :class:`RemoteServerLifecycle` is a server someone else runs.
 
-Both are the SAME :class:`SubprocessServerLifecycle`, differing only by
-``command_prefix`` — so there is nothing per-platform to re-implement. A web
-server that hosts many projects uses :class:`ServerPool` to keep ONE server per
-project (the model is chosen per request, so one server serves every model).
+A web server that hosts many projects uses :class:`ServerPool` to keep ONE server
+per project (the model is chosen per request, so one server serves every model).
 
 Qt-free, stdlib-only: importable by any host.
 """
@@ -87,8 +85,8 @@ class RemoteServerLifecycle(ServerLifecycle):
 
 
 class SubprocessServerLifecycle(ServerLifecycle):
-    """Spawn ``opencode serve`` as a child process — the ONE spawner for both
-    hosts.
+    """Spawn ``opencode serve`` as a child process; ``stop`` ends that child (never a
+    relay's grandchild: see the module docstring).
 
     Args:
         project_cwd: Working dir the server runs in (selects that project's
@@ -97,9 +95,9 @@ class SubprocessServerLifecycle(ServerLifecycle):
         host: Bind/host used to reach the server.
         port: TCP port (``0`` lets a real impl pick; a fixed port is typical).
         command_prefix: Argv prefix before the ``opencode`` invocation —
-            ``[]`` (default) on a native-Linux host; ``["wsl", "bash", "-ic"]``
-            on the Windows/WSL desktop (with ``shell_wrap=True`` so the
-            invocation collapses into the single string ``bash -ic`` expects).
+            ``[]`` (default) on a native host. A prefix makes the child a relay
+            (e.g. ``["wsl", "bash", "-ic"]`` with ``shell_wrap=True``), which
+            ``stop`` does not see through.
         opencode_bin: The ``opencode`` executable name/path.
         extra_args: Extra ``opencode serve`` args (beyond ``--port``/``--hostname``).
         health_path: Endpoint polled to confirm readiness (``/config``; the
