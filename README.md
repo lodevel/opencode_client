@@ -40,18 +40,6 @@ backend = OpenCodeBackend(
     lifecycle=SubprocessServerLifecycle(project_cwd="/path/to/project"),
 )
 
-# Windows/WSL desktop: same client, WSL spawn.
-backend = OpenCodeBackend(
-    cfg,
-    lifecycle=SubprocessServerLifecycle(
-        project_cwd=cfg.working_directory,
-        command_prefix=[cfg.wsl_path, "bash", "-ic"],
-        shell_wrap=True,
-        env_inline={"OPENCODE_ENABLE_EXA": "1"},
-        health_path="/health",
-    ),
-)
-
 # Attach to an already-running / shared server (never spawns).
 backend = OpenCodeBackend(cfg, lifecycle=RemoteServerLifecycle("http://host:4096"))
 ```

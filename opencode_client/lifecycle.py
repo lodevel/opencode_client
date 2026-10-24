@@ -5,11 +5,8 @@ The reusable :class:`~opencode_client.client.OpenCodeBackend` only ever talks to
 a *URL*; it never spawns anything. HOW an ``opencode serve`` process comes to
 exist behind that URL is a :class:`ServerLifecycle`:
 
-* :class:`SubprocessServerLifecycle` spawns it as a child process (a native
-  ``opencode serve …``, e.g. on a Linux web server). Its ``stop`` ends that child,
-  so the child must BE the server: through a relay such as ``wsl.exe`` the server
-  can outlive it. The Windows desktop runs ``opencode`` inside WSL and so spawns
-  and stops it with its own server manager (by the server's Linux pid) instead.
+* :class:`SubprocessServerLifecycle` spawns a native ``opencode serve …`` as a
+  child process (e.g. on a Linux web server).
 * :class:`RemoteServerLifecycle` is a server someone else runs.
 
 A web server that hosts many projects uses :class:`ServerPool` to keep ONE server
@@ -85,30 +82,16 @@ class RemoteServerLifecycle(ServerLifecycle):
 
 
 class SubprocessServerLifecycle(ServerLifecycle):
-    """Spawn ``opencode serve`` as a child process; ``stop`` ends that child (never a
-    relay's grandchild: see the module docstring).
+    """Spawn ``opencode serve`` as a child process; ``stop`` ends that child.
 
     Args:
         project_cwd: Working dir the server runs in (selects that project's
-            ``opencode.json`` providers/models). On Windows this is a Windows
-            path that ``wsl.exe`` translates.
+            ``opencode.json`` providers/models).
         host: Bind/host used to reach the server.
         port: TCP port (``0`` lets a real impl pick; a fixed port is typical).
-        command_prefix: Argv prefix before the ``opencode`` invocation —
-            ``[]`` (default) on a native host. A prefix makes the child a relay
-            (e.g. ``["wsl", "bash", "-ic"]`` with ``shell_wrap=True``), which
-            ``stop`` does not see through.
         opencode_bin: The ``opencode`` executable name/path.
         extra_args: Extra ``opencode serve`` args (beyond ``--port``/``--hostname``).
-        health_path: Endpoint polled to confirm readiness (``/config``; the
-            desktop historically polled ``/health`` — pass that here to match).
-        shell_wrap: Collapse the ``opencode serve …`` invocation into ONE argv
-            element (space-joined) instead of separate items — required when the
-            prefix ends in a shell that takes its command as a single string
-            (``bash -ic "<cmd>"``). Native spawns leave this ``False``.
-        env_inline: Env assignments prepended INLINE to the command string
-            (e.g. ``{"OPENCODE_ENABLE_EXA": "1"}``) — used with ``shell_wrap``
-            because ``wsl.exe`` will not forward the parent's environment.
+        health_path: Endpoint polled to confirm readiness.
     """
 
     def __init__(
@@ -116,22 +99,16 @@ class SubprocessServerLifecycle(ServerLifecycle):
         project_cwd: Optional[str] = None,
         host: str = "127.0.0.1",
         port: int = 4096,
-        command_prefix: Optional[List[str]] = None,
         opencode_bin: str = "opencode",
         extra_args: Optional[List[str]] = None,
         health_path: str = "/config",
-        shell_wrap: bool = False,
-        env_inline: Optional[dict] = None,
     ) -> None:
         self._cwd = project_cwd
         self._host = host
         self._port = port
-        self._prefix = list(command_prefix or [])
         self._bin = opencode_bin
         self._extra = list(extra_args or [])
         self._health_path = health_path
-        self._shell_wrap = shell_wrap
-        self._env_inline = dict(env_inline or {})
         self._proc: Optional[subprocess.Popen] = None
         self._lock = threading.Lock()
 
@@ -139,8 +116,8 @@ class SubprocessServerLifecycle(ServerLifecycle):
     def url(self) -> Optional[str]:
         return f"http://{self._host}:{self._port}"
 
-    def _opencode_argv(self) -> List[str]:
-        """The ``opencode serve …`` invocation itself (no host prefix)."""
+    def _command(self) -> List[str]:
+        """The ``opencode serve …`` invocation."""
         return [
             self._bin,
             "serve",
@@ -150,18 +127,6 @@ class SubprocessServerLifecycle(ServerLifecycle):
             self._host,
             *self._extra,
         ]
-
-    def _command(self) -> List[str]:
-        argv = self._opencode_argv()
-        if not self._shell_wrap:
-            # Native/flat: prefix + argv as separate items (``wsl opencode …``
-            # or bare ``opencode …``).
-            return [*self._prefix, *argv]
-        # Shell-wrapped: inline env + the whole invocation as ONE string, the
-        # single argument ``bash -ic`` expects (``wsl bash -ic "ENV opencode …"``).
-        env = " ".join(f"{k}={v}" for k, v in self._env_inline.items())
-        command_string = (env + " " if env else "") + " ".join(argv)
-        return [*self._prefix, command_string]
 
     def is_alive(self) -> bool:
         base = self.url

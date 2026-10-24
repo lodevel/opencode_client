@@ -23,32 +23,6 @@ class _FakeProc:
 
 
 class TestSubprocessLifecycle:
-    def test_command_prefix_unifies_wsl_and_native(self):
-        wsl = lc.SubprocessServerLifecycle(command_prefix=["wsl"], port=4096)
-        native = lc.SubprocessServerLifecycle(command_prefix=[], port=4096)
-        assert wsl._command()[:3] == ["wsl", "opencode", "serve"]
-        assert native._command()[:2] == ["opencode", "serve"]
-        # Only the prefix differs — one implementation, two hosts.
-        assert wsl._command()[1:] == native._command()
-
-    def test_desktop_shell_wrapped_command(self):
-        # The Windows/WSL desktop spawns `wsl bash -ic "<one string>"`: the whole
-        # opencode invocation (plus inline env, since wsl.exe won't forward it)
-        # must collapse into a SINGLE argv element.
-        desk = lc.SubprocessServerLifecycle(
-            command_prefix=["wsl", "bash", "-ic"],
-            shell_wrap=True,
-            env_inline={"OPENCODE_ENABLE_EXA": "1"},
-            port=4096,
-            host="127.0.0.1",
-        )
-        cmd = desk._command()
-        assert cmd[:3] == ["wsl", "bash", "-ic"]
-        assert len(cmd) == 4  # the command is one string, not split
-        assert cmd[3] == (
-            "OPENCODE_ENABLE_EXA=1 opencode serve --port 4096 --hostname 127.0.0.1"
-        )
-
     def test_ensure_running_spawns_then_returns_url(self, monkeypatch):
         spawned = {}
 
@@ -63,7 +37,7 @@ class TestSubprocessLifecycle:
         monkeypatch.setattr(lc.subprocess, "Popen", fake_popen)
 
         server = lc.SubprocessServerLifecycle(
-            project_cwd="/proj", command_prefix=[], port=4096
+            project_cwd="/proj", port=4096
         )
         url = server.ensure_running(timeout=5)
         assert url == "http://127.0.0.1:4096"
@@ -77,14 +51,14 @@ class TestSubprocessLifecycle:
             lc.subprocess, "Popen",
             lambda *a, **k: called.__setitem__("popen", True) or _FakeProc(),
         )
-        server = lc.SubprocessServerLifecycle(command_prefix=[], port=4096)
+        server = lc.SubprocessServerLifecycle(port=4096)
         assert server.ensure_running() == "http://127.0.0.1:4096"
         assert called["popen"] is False  # a live server is reused, not respawned
 
     def test_stop_is_idempotent(self, monkeypatch):
         monkeypatch.setattr(lc, "_health_ok", lambda *a, **k: False)
         monkeypatch.setattr(lc.subprocess, "Popen", lambda *a, **k: _FakeProc())
-        server = lc.SubprocessServerLifecycle(command_prefix=[], port=4096)
+        server = lc.SubprocessServerLifecycle(port=4096)
         try:
             server.ensure_running(timeout=0.5)
         except lc.ServerUnavailable:
