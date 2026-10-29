@@ -71,6 +71,7 @@ class ResponseParser:
             # a generic string here hides the only useful thing we were sent.
             # Uncapped for the same reason: truncating the message defeats it.
             response.success = False
+            response.contract_broken = True
             if raw_response.strip():
                 response.assistant_message = self._extract_text_message(raw_response, limit=None)
                 response.error_message = response.assistant_message
@@ -84,6 +85,7 @@ class ResponseParser:
             # Here the decode error IS information (it carries the position), but
             # so is the payload that failed to parse — keep both, error first.
             response.success = False
+            response.contract_broken = True
             response.assistant_message = self._extract_text_message(raw_response, limit=None)
             response.error_message = (
                 f"Invalid JSON: {e}\n\n{response.assistant_message}"

@@ -73,6 +73,9 @@ class LLMResponse:
     success: bool = False
     error_message: str = ""
     context_exceeded: bool = False  # True if context length exceeded
+    # True when the model DID answer but not in the contract: no JSON object in its
+    # reply, or one that does not parse. Worth asking again; a transport failure is not.
+    contract_broken: bool = False
     # True when the backend lost its server-side session (server replaced) and
     # transparently minted a fresh one + replayed the client transcript for THIS
     # turn. The dock surfaces a one-line 'reconnected, tool results not replayed'.
