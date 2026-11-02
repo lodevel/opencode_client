@@ -109,7 +109,7 @@ def build_run_skill_mcp_block(
     venv_python_win: str,
     mcp_script_win: str,
     server_port_file_win: str,
-    skill_roots_win: list,
+    skills_file_win: str,
     secret: str,
     universe_file_win: str = "",
     max_depth: int = 3,
@@ -119,9 +119,9 @@ def build_run_skill_mcp_block(
     Mirrors :func:`build_project_tools_mcp_block` but carries the extra host state
     run_skill needs: ``--server-port-file`` (the launch pid-file — the server reads
     its own port from it at call time, because the port is OS-assigned AFTER this
-    config is written), one ``--skill-root`` per root (ASCENDING precedence, to
-    resolve a child ``skill_id``), ``--max-depth``, and the HMAC secret via the block
-    ``environment`` (OpenCode delivers it as ``RUN_SKILL_SECRET`` — verified honored).
+    config is written), ``--skills-file`` (the JSON ``{skill id: folder}`` map the host
+    keeps current, read at call time to resolve a child ``skill_id``), ``--max-depth``,
+    and the HMAC secret via the block ``environment`` (OpenCode delivers it as ``RUN_SKILL_SECRET`` — verified honored).
     A blank secret makes every call fail-closed. Merge into the master opencode.json's
     ``mcp`` object.
     """
@@ -133,8 +133,7 @@ def build_run_skill_mcp_block(
     ]
     if universe_file_win:
         cmd += ["--universe-file", universe_file_win]
-    for root in skill_roots_win:
-        cmd += ["--skill-root", root]
+    cmd += ["--skills-file", skills_file_win]
     return {
         "run_skill": {
             "type": "local",
