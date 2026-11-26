@@ -49,8 +49,8 @@ procedure authoring. Respond CONSERVATIVELY:
   brief clarifying question. Do NOT proactively review the procedure
   or produce a proposal.
 - If the user asks a question, answer it without modifying artifacts.
-- Never include a proposal (procedure_json, test_code, procedure_text)
-  unless the user explicitly asked for a change.
+- Never include a proposal (test_code, procedure_text) unless the user
+  explicitly asked for a change.
 """
 
 
@@ -100,10 +100,6 @@ You MUST respond with a valid JSON object following this schema:
     "assumptions": ["any assumptions made"]
   },
   "proposals": {
-    "procedure_json": {
-      "mode": "replace",
-      "content": { /* the full JSON object */ }
-    },
     "test_code": {
       "mode": "replace",
       "content": "the full Python code"
@@ -124,8 +120,8 @@ You MUST respond with a valid JSON object following this schema:
 
 Rules:
 - Always include "assistant_message" with a helpful message
-- For review tasks, include validation.issues[] with problems found AND include proposals with the fixes
-- For generation tasks, include proposals with the generated artifacts
+- For review tasks, include validation.issues[] with the problems found, and a proposal with the fixes only where the output contract allows one
+- Propose only the artifacts the output contract allows: procedure.json is never proposed, the engine makes it from procedure_text
 - Set proposal mode to null if not providing that artifact
 - Only UTF-8
 """
