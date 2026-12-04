@@ -108,6 +108,7 @@ class LLMResponse:
 
     # Session updates
     session_delta: dict[str, Any] = field(default_factory=dict)
+    model_discontinued: bool = False  # The host can help the user choose a different model.
     
     @property
     def has_proposals(self) -> bool:

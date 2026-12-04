@@ -10,6 +10,7 @@ the model rides the message body, and context resolves from /config/providers.
 
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -32,6 +33,7 @@ class _MockOpenCode(BaseHTTPRequestHandler):
     sessions_created = 0
     # Body a test wants POST /session/<id>/message to answer with (always 200).
     message_reply = None
+    event_error = None
 
     def log_message(self, *a):  # silence
         pass
@@ -54,6 +56,23 @@ class _MockOpenCode(BaseHTTPRequestHandler):
                         "claude-3-5-sonnet": {"limit": {"context": 200000}}}}
                 ]
             })
+        elif self.path == "/event":
+            session = f"sess-{type(self).sessions_created}"
+            data = json.dumps(
+                {
+                    "type": "session.error",
+                    "properties": {"sessionID": session, "error": type(self).event_error},
+                }
+            )
+            event = f"data: {data}\n\n".encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(event)))
+            self.end_headers()
+            self.wfile.write(event)
+        elif self.path.partition("?")[0].endswith("/message"):
+            reply = type(self).message_reply
+            self._json(200, [reply] if reply is not None else [])
         else:
             self._json(404, {"name": "NotFoundError"})
 
@@ -63,6 +82,9 @@ class _MockOpenCode(BaseHTTPRequestHandler):
         if self.path == "/session":
             type(self).sessions_created += 1
             self._json(200, {"id": f"sess-{type(self).sessions_created}"})
+        elif self.path.endswith("/prompt_async"):
+            self.send_response(204)
+            self.end_headers()
         elif self.path.endswith("/message") and type(self).message_reply is not None:
             # OpenCode answers 200 even when the model/provider refused; the
             # failure rides in info.error, not in the HTTP status.
@@ -75,6 +97,7 @@ class _MockOpenCode(BaseHTTPRequestHandler):
 def mock_server():
     _MockOpenCode.sessions_created = 0
     _MockOpenCode.message_reply = None
+    _MockOpenCode.event_error = None
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockOpenCode)
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
@@ -201,6 +224,68 @@ class TestErrorEnvelope:
         resp = self._send(mock_server, _TEXT_REPLY)
         assert resp.success is True
         assert resp.assistant_message.strip() == "hello from the model"
+
+    @pytest.mark.parametrize("streaming", [False, True])
+    @pytest.mark.parametrize("prompt", [None, "classify this IC"])
+    def test_retired_model_is_a_provider_failure(self, mock_server, streaming, prompt):
+        reply = deepcopy(_ERROR_ENVELOPE)
+        info = reply["info"]
+        info.update(role="assistant", modelID="GLM-5.2", providerID="t-system")
+        info["error"]["data"].update(
+            statusCode=404,
+            message='Not Found: {"detail":"This model has been discontinued."}',
+            responseHeaders={"set-cookie": "source-metadata"},
+        )
+        _MockOpenCode.message_reply = reply
+        backend = _backend(mock_server)
+        assert backend.start()
+        send = backend.send_request_streaming if streaming else backend.send_request
+        response = send(LLMRequest(task=LLMTask.AD_HOC_CHAT, raw_prompt=prompt))
+        assert not response.success
+        assert not response.contract_broken
+        assert response.model_discontinued
+        assert response.error_message == "GLM-5.2 is no longer available from t-system."
+        assert not response.raw_response
+        assert not response.assistant_message
+
+    @pytest.mark.parametrize("has_previous_reply", [False, True])
+    def test_terminal_error_survives_delayed_history(self, mock_server, has_previous_reply):
+        _MockOpenCode.event_error = {
+            "name": "APIError",
+            "data": {"statusCode": 404, "message": "This model has been discontinued."},
+        }
+        if has_previous_reply:
+            _MockOpenCode.message_reply = {
+                "info": {"role": "assistant"},
+                "parts": [{"type": "text", "text": "An earlier reply"}],
+            }
+        backend = _backend(mock_server, model="t-system/GLM-5.2")
+        assert backend.start()
+        response = backend.send_request_streaming(
+            LLMRequest(task=LLMTask.AD_HOC_CHAT, raw_prompt="new turn")
+        )
+        assert not response.success
+        assert response.model_discontinued
+        assert response.error_message == "GLM-5.2 is no longer available from t-system."
+        assert not response.assistant_message
+
+    def test_context_error_can_recover_in_the_final_reply(self, mock_server):
+        _MockOpenCode.event_error = {
+            "name": "APIError",
+            "data": {"message": "context_length_exceeded"},
+        }
+        _MockOpenCode.message_reply = {
+            "info": {"role": "assistant", "error": None},
+            "parts": [{"type": "text", "text": "A reply after compaction"}],
+        }
+        backend = _backend(mock_server)
+        assert backend.start()
+        response = backend.send_request_streaming(
+            LLMRequest(task=LLMTask.AD_HOC_CHAT, raw_prompt="new turn")
+        )
+        assert response.success
+        assert not response.context_exceeded
+        assert response.assistant_message == "A reply after compaction"
 
 
 class TestProseInsteadOfContractJson:

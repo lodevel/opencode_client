@@ -7,6 +7,7 @@ Uses a persistent OpenCode server for faster responses.
 import base64
 import mimetypes
 import os
+import re
 import subprocess
 import threading
 import time
@@ -135,6 +136,46 @@ def _file_part(path: Path) -> dict:
     data = base64.b64encode(path.read_bytes()).decode("ascii")
     return {"type": "file", "mime": mime, "url": f"data:{mime};base64,{data}",
             "filename": path.name}
+
+
+def _assistant_failure(info: object) -> Optional[LLMResponse]:
+    """The provider's error arrives in OpenCode's assistant envelope."""
+    if not isinstance(info, dict) or not info.get("error"):
+        return None
+
+    error = info["error"]
+    if not isinstance(error, dict):
+        return LLMResponse(error_message="OpenCode could not complete the request.")
+
+    data = error.get("data") or {}
+    detail = data.get("message") if isinstance(data, dict) else None
+    message = detail.strip() if isinstance(detail, str) else ""
+    if error.get("name") == "MessageAbortedError":
+        return LLMResponse(error_message="Request was aborted")
+    if "context_length_exceeded" in message:
+        return LLMResponse(error_message="Context length exceeded", context_exceeded=True)
+    if (
+        isinstance(data, dict)
+        and data.get("statusCode") == 404
+        and "this model has been discontinued" in message.casefold()
+    ):
+        model = _identifier(info.get("modelID")) or "The selected model"
+        provider = _identifier(info.get("providerID"))
+        source = f" from {provider}" if provider else ""
+        return LLMResponse(
+            error_message=f"{model} is no longer available{source}.",
+            model_discontinued=True,
+        )
+
+    name = _identifier(error.get("name")) or "Error"
+    return LLMResponse(error_message=message or f"{name} (no message)")
+
+
+def _identifier(value: object) -> str:
+    """Only show a model or provider identifier, without markup or a payload."""
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9._:/-]{1,160}", value):
+        return value
+    return ""
 
 
 class OpenCodeBackend(LLMBackend):
@@ -472,7 +513,7 @@ class OpenCodeBackend(LLMBackend):
             log.debug("Streaming: listening for SSE events...")
             response = self._consume_sse_events(
                 sse_response, session_id, request,
-                thinking_callback, text_callback,
+                thinking_callback, text_callback, body.get("model", {}),
             )
             
             return response
@@ -491,6 +532,7 @@ class OpenCodeBackend(LLMBackend):
         request: LLMRequest,
         thinking_callback: Optional[Callable[[str], None]],
         text_callback: Optional[Callable[[str], None]],
+        requested_model: dict[str, str],
     ) -> LLMResponse:
         """Consume SSE events, emit streaming callbacks, then fetch final response.
         
@@ -506,6 +548,7 @@ class OpenCodeBackend(LLMBackend):
         part_snapshots = {}  # part_id -> last known text length
         # Track whether we've seen an assistant part (reasoning proves it)
         seen_assistant_part = [False]
+        terminal_failure = None
         
         try:
             event_data_buffer = ""
@@ -560,9 +603,10 @@ class OpenCodeBackend(LLMBackend):
                             if evt_type == "session.error":
                                 err_session = props.get("sessionID", "")
                                 if err_session == session_id or not err_session:
-                                    error_info = props.get("error", {})
-                                    error_msg = error_info.get("data", {}).get("message", str(error_info))
-                                    log.warning(f"Streaming: session.error: {error_msg}")
+                                    log.warning("Streaming: OpenCode reported a session error")
+                                    failure = _assistant_failure({**requested_model, **props})
+                                    if failure is not None and failure.model_discontinued:
+                                        terminal_failure = failure
                                     break
                             
                             if evt_type == "session.status":
@@ -608,6 +652,10 @@ class OpenCodeBackend(LLMBackend):
                 error_message="Request cancelled",
             )
         
+        # The error event can arrive before OpenCode writes this turn into history.
+        if terminal_failure is not None:
+            return terminal_failure
+
         # 4. Fetch the final complete response via GET /session/{id}/message
         return self._fetch_final_response(session_id, request, accumulated_thinking)
     
@@ -788,27 +836,10 @@ class OpenCodeBackend(LLMBackend):
             
             log.debug(f"Streaming: fetched final response, length={len(raw_response)}")
             
-            # Check for errors in the assistant message
-            info = last_assistant.get("info", {})
-            error_info = info.get("error")
-            if error_info:
-                error_name = error_info.get("name", "")
-                if error_name == "MessageAbortedError":
-                    return LLMResponse(
-                        success=False,
-                        error_message="Request was aborted",
-                        raw_response=raw_response,
-                    )
-                error_data = error_info.get("data", {})
-                error_msg = error_data.get("message", str(error_info))
-                if "context_length_exceeded" in error_msg:
-                    return LLMResponse(
-                        success=False,
-                        error_message="Context length exceeded",
-                        context_exceeded=True,
-                        raw_response=raw_response,
-                    )
-            
+            failure = _assistant_failure(last_assistant.get("info"))
+            if failure is not None:
+                return failure
+
             # Parse through the standard response parser
             llm_response = self._response_parser.parse(
                 raw_response, request.task, plain_text=request.raw_prompt is not None
@@ -1022,7 +1053,15 @@ class OpenCodeBackend(LLMBackend):
                     )
 
             log.debug(f"HTTP response: status={response.status_code}, content-length={len(response.text)}")
-            log.debug(f"Response headers: {dict(response.headers)}")
+            raw_response = response.text
+            try:
+                payload = json.loads(raw_response)
+            except json.JSONDecodeError:
+                payload = None
+            failure = _assistant_failure(payload.get("info")) if isinstance(payload, dict) else None
+            if failure is not None:
+                failure.session_rehydrated = rehydrated
+                return failure
 
             if response.status_code != 200:
                 return LLMResponse(
@@ -1031,10 +1070,7 @@ class OpenCodeBackend(LLMBackend):
                     raw_response=response.text,
                     session_rehydrated=rehydrated,
                 )
-            
-            # Parse response
-            raw_response = response.text
-            
+
             # Log response details for debugging
             log.debug(f"Raw response length: {len(raw_response)} chars")
             if len(raw_response) == 0:
@@ -1046,40 +1082,7 @@ class OpenCodeBackend(LLMBackend):
                     error_message="OpenCode returned empty response (0 chars)",
                     raw_response="",
                 )
-            
-            # Error envelope: OpenCode answers HTTP 200 and carries a model or
-            # provider failure in info.error (the upstream status rides inside
-            # error.data). EVERY truthy envelope is a failure -- the plain-text
-            # parse path sets success=True unconditionally, so anything not
-            # caught here reaches the user rendered as the assistant's reply.
-            # A benign "error": null must NOT trip this, hence the truthy check.
-            try:
-                response_data = json.loads(raw_response)
-                info = response_data.get("info") or {}
-                error_info = info.get("error") or {}
-                if error_info:
-                    error_data = error_info.get("data") or {}
-                    message = str(error_data.get("message") or "").strip()
-                    name = str(error_info.get("name") or "Error")
-                    context_exceeded = "context_length_exceeded" in message
-                    if context_exceeded:
-                        log.warning("Context length exceeded error detected")
-                        message = "Context length exceeded"
-                    else:
-                        log.warning(f"OpenCode returned an error envelope: {name}: {message}")
-                    return LLMResponse(
-                        success=False,
-                        error_message=message or f"{name} (no message)",
-                        context_exceeded=context_exceeded,
-                        raw_response=raw_response,
-                        session_rehydrated=rehydrated,
-                    )
-            except (json.JSONDecodeError, KeyError, AttributeError) as e:
-                # Not an error envelope, continue normal parsing
-                log.debug(f"Error-envelope probe did not match ({type(e).__name__}); continuing normal parsing")
-            
-            log.debug(f"Raw response preview: {raw_response[:200]}")
-            
+
             # Parse the response
             llm_response = self._response_parser.parse(
                 raw_response, request.task, plain_text=request.raw_prompt is not None
@@ -1087,14 +1090,14 @@ class OpenCodeBackend(LLMBackend):
             llm_response.session_rehydrated = rehydrated
 
             # Extract and assign token usage using base class method
-            try:
-                response_data = json.loads(raw_response)
-                prompt_tokens, completion_tokens, total_tokens = self._extract_token_usage(response_data)
-                llm_response.prompt_tokens = prompt_tokens
-                llm_response.completion_tokens = completion_tokens
-                llm_response.total_tokens = total_tokens
-            except (json.JSONDecodeError, KeyError) as e:
-                log.warning(f"Failed to extract token usage: {e}")
+            if isinstance(payload, dict):
+                try:
+                    prompt_tokens, completion_tokens, total_tokens = self._extract_token_usage(payload)
+                    llm_response.prompt_tokens = prompt_tokens
+                    llm_response.completion_tokens = completion_tokens
+                    llm_response.total_tokens = total_tokens
+                except KeyError as e:
+                    log.warning(f"Failed to extract token usage: {e}")
             
             return llm_response
             
