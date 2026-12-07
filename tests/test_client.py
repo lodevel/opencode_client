@@ -13,6 +13,7 @@ from __future__ import annotations
 from copy import deepcopy
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -34,6 +35,8 @@ class _MockOpenCode(BaseHTTPRequestHandler):
     # Body a test wants POST /session/<id>/message to answer with (always 200).
     message_reply = None
     event_error = None
+    # Seconds GET /event waits before its event (a server silent on the reply's stream).
+    event_stall = 0.0
 
     def log_message(self, *a):  # silence
         pass
@@ -69,6 +72,7 @@ class _MockOpenCode(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Content-Length", str(len(event)))
             self.end_headers()
+            time.sleep(type(self).event_stall)
             self.wfile.write(event)
         elif self.path.partition("?")[0].endswith("/message"):
             reply = type(self).message_reply
@@ -98,7 +102,8 @@ def mock_server():
     _MockOpenCode.sessions_created = 0
     _MockOpenCode.message_reply = None
     _MockOpenCode.event_error = None
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockOpenCode)
+    _MockOpenCode.event_stall = 0.0
+    srv =ThreadingHTTPServer(("127.0.0.1", 0), _MockOpenCode)
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
     host, port = srv.server_address
@@ -158,6 +163,32 @@ class TestSeam:
     def test_get_context_window_from_server(self, mock_server):
         b = _backend(mock_server, model="anthropic/claude-3-5-sonnet")
         assert b.get_context_window() == 200000
+
+    def test_each_line_of_a_reply_s_stream_tells_the_lifecycle_the_server_was_heard(
+        self, mock_server
+    ):
+        heard = []
+
+        class _Heard(RemoteServerLifecycle):
+            def heard(self):
+                heard.append(True)
+
+        b = OpenCodeBackend(OpenCodeConfig(), lifecycle=_Heard(mock_server))
+        assert b.start()
+        b.send_request_streaming(LLMRequest(task=LLMTask.AD_HOC_CHAT, raw_prompt="hi"))
+        assert heard  # the mock's one event: its data line and the blank line ending it
+
+    def test_a_reply_with_no_answer_in_time_is_flagged_timed_out(self, mock_server):
+        _MockOpenCode.event_stall = 1.5
+        b = OpenCodeBackend(
+            OpenCodeConfig(request_timeout=0.3), lifecycle=RemoteServerLifecycle(mock_server)
+        )
+        assert b.start()
+        response = b.send_request_streaming(LLMRequest(task=LLMTask.AD_HOC_CHAT, raw_prompt="hi"))
+        assert not response.success and response.timed_out
+        assert not _backend(mock_server).send_request_streaming(
+            LLMRequest(task=LLMTask.AD_HOC_CHAT, raw_prompt="hi")
+        ).timed_out
 
 
 class TestResolveContextWindow:

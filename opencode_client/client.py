@@ -566,6 +566,7 @@ class OpenCodeBackend(LLMBackend):
 
                 if line is None:
                     continue
+                self._lifecycle.heard()  # the server answers, whatever its health endpoint says
 
                 line_str = line if isinstance(line, str) else line.decode("utf-8", errors="replace")
                 
@@ -637,6 +638,7 @@ class OpenCodeBackend(LLMBackend):
                     f"{int(self.config.request_timeout)}s — check that the model "
                     f"server is reachable."
                 ),
+                timed_out=True,
             )
         finally:
             try:
@@ -1105,6 +1107,7 @@ class OpenCodeBackend(LLMBackend):
             return LLMResponse(
                 success=False,
                 error_message="Request timed out",
+                timed_out=True,
             )
         except requests.exceptions.RequestException as e:
             return LLMResponse(
@@ -1172,6 +1175,7 @@ class OpenCodeBackend(LLMBackend):
             return LLMResponse(
                 success=False,
                 error_message="Request timed out",
+                timed_out=True,
             )
         except Exception as e:
             return LLMResponse(

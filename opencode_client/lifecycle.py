@@ -46,6 +46,10 @@ class ServerLifecycle(abc.ABC):
     def stop(self) -> None:
         """Stop the server (best-effort; idempotent)."""
 
+    def heard(self) -> None:
+        """The server just sent data on a reply's stream: it answers, even while its health
+        endpoint is slow (a host may time the server's silence by it). Nothing by default."""
+
     @property
     @abc.abstractmethod
     def url(self) -> Optional[str]:
