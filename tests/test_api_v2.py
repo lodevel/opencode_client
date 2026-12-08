@@ -1,0 +1,292 @@
+"""OpenCodeBackend on an OpenCode 2 server (``api_version`` 2, ``api_v2``), against a mock v2
+server: the v1 message body a turn builds becomes the session's model, permissions and skill
+entry, the reply is read back in the v1 shape, and every call carries the server's password.
+The shapes are the ones measured on 2.4.4-aie (notes/opencode_v2/studio_design.md §1)."""
+
+from __future__ import annotations
+
+import base64
+import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from opencode_client import api_v2
+from opencode_client.backend_base import LLMRequest, LLMTask
+from opencode_client.client import OpenCodeBackend, OpenCodeConfig
+from opencode_client.lifecycle import RemoteServerLifecycle
+
+_PASSWORD = "pw-123"
+_AUTH = "Basic " + base64.b64encode(f"opencode:{_PASSWORD}".encode()).decode()
+
+
+def _assistant(text, tokens=None):
+    return {
+        "type": "assistant",
+        "model": {"id": "m", "providerID": "fake"},
+        "content": [{"type": "reasoning", "text": "thought"}, {"type": "text", "text": text}],
+        "tokens": tokens or {"input": 10, "output": 2, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+    }
+
+
+# A finished turn as the server lists it: newest first, the turn's idle item on top.
+_GOOD_TURN = [
+    {"type": "idle", "outcome": "succeeded"},
+    _assistant("hello from v2", {"input": 50, "output": 3, "reasoning": 0, "cache": {"read": 0, "write": 0}}),
+    _assistant("", {"input": 900, "output": 1, "reasoning": 0, "cache": {"read": 0, "write": 0}}),
+    {"type": "user", "text": "hi"},
+]
+
+
+class _MockV2(BaseHTTPRequestHandler):
+    """A v2 server: ``/api/*`` behind Basic auth, every request recorded."""
+
+    calls: list = []
+    messages: list = []
+    events: list = []
+    event_stall = 0.0
+    sessions = 0
+    gone = set()  # session ids the server no longer knows
+
+    def log_message(self, *a):
+        pass
+
+    def _json(self, code, obj=None):
+        body = json.dumps(obj).encode() if obj is not None else b""
+        self.send_response(code)
+        if obj is not None:
+            self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _handle(self, method):
+        path = self.path.partition("?")[0]
+        if path == "/config":  # the lifecycle's health poll: the web UI answers it
+            return self._json(200, {})
+        if self.headers.get("Authorization") != _AUTH:
+            return self._json(401, {"_tag": "UnauthorizedError", "message": "Authentication required"})
+        length = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(length)) if length else None
+        cls = type(self)
+        cls.calls.append((method, path, body))
+        parts = path.split("/")
+        sid = parts[3] if len(parts) > 3 and parts[2] == "session" else parts[4] if len(parts) > 4 else ""
+        if sid in cls.gone:
+            return self._json(404, {"_tag": "SessionNotFoundError", "sessionID": sid})
+        if (method, path) == ("POST", "/api/session"):
+            cls.sessions += 1
+            return self._json(200, {"data": {"id": f"ses_{cls.sessions}"}})
+        if path == "/api/event":
+            return self._events()
+        if path.endswith("/message"):
+            return self._json(200, {"data": cls.messages, "cursor": {}})
+        if path.endswith("/prompt"):
+            return self._json(200, {"data": {"type": "user"}})
+        if path.endswith("/interrupt"):
+            return self._json(200, {"interrupted": True})
+        if path.endswith("/compact"):
+            return self._json(200 if body == {} else 400, {"data": {}})
+        if path == "/api/model":
+            return self._json(200, {"data": [{"id": "m", "providerID": "fake", "limit": {"context": 64000}}]})
+        if path == "/api/model/default":
+            return self._json(200, {"data": {"id": "d", "providerID": "fake", "limit": {"context": 8000}}})
+        return self._json(204)
+
+    def _events(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        time.sleep(type(self).event_stall)
+        for event in type(self).events:
+            self.wfile.write(b"data: " + json.dumps(event).encode() + b"\n\n")
+            self.wfile.flush()
+
+    def do_GET(self):
+        self._handle("GET")
+
+    def do_POST(self):
+        self._handle("POST")
+
+    def do_PUT(self):
+        self._handle("PUT")
+
+    def do_PATCH(self):
+        self._handle("PATCH")
+
+    def do_DELETE(self):
+        self._handle("DELETE")
+
+
+@pytest.fixture()
+def server():
+    _MockV2.calls = []
+    _MockV2.messages = list(_GOOD_TURN)
+    _MockV2.events = []
+    _MockV2.event_stall = 0.0
+    _MockV2.sessions = 0
+    _MockV2.gone = set()
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockV2)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    host, port = srv.server_address
+    try:
+        yield f"http://{host}:{port}"
+    finally:
+        srv.shutdown()
+
+
+def _backend(url, model="fake/m", password=_PASSWORD, **config):
+    backend = OpenCodeBackend(
+        OpenCodeConfig(model=model, api_version=2, server_password=password, **config),
+        lifecycle=RemoteServerLifecycle(url),
+    )
+    assert backend.start() is (password == _PASSWORD)
+    return backend
+
+
+def _calls(method, ending):
+    return [body for m, path, body in _MockV2.calls if m == method and path.endswith(ending)]
+
+
+def _event(kind, sid="ses_1", **data):
+    return {"type": kind, "data": {"sessionID": sid, **data}}
+
+
+class TestPureMaps:
+    @pytest.mark.parametrize(
+        "printed, api",
+        [("1.19.5", 1), ("opencode v2.4.4-aie", 2), ("bashrc noise 3.1.0\n1.19.5\n", 1), ("", 1)],
+    )
+    def test_the_version_printed_says_the_api(self, printed, api):
+        assert api_v2.api_version(printed) == api
+
+    def test_tools_become_rules_denying_all_but_those_switched_on(self):
+        rules = api_v2.permissions({"bash": False, "pdf_tools_read_rule": True, "webfetch": False})
+        assert rules == [
+            {"action": "*", "resource": "*", "effect": "deny"},
+            {"action": "pdf_tools_read_rule", "resource": "*", "effect": "allow"},
+        ]
+
+    def test_mcp_blocks_take_the_v2_form_with_code_mode_off(self):
+        block = {"type": "local", "command": ["py", "s.py"], "enabled": True, "environment": {"K": "v"}}
+        assert api_v2.mcp_servers({"pdf_tools": block}) == {
+            "servers": {
+                "pdf_tools": {"type": "local", "command": ["py", "s.py"], "environment": {"K": "v"}, "codemode": False}
+            }
+        }
+
+
+class TestTurn:
+    def test_every_call_needs_the_server_s_password(self, server):
+        _backend(server, password="wrong")  # start() fails: the session cannot be created
+        assert not _MockV2.calls
+
+    def test_a_turn_gives_the_session_its_model_tools_and_skill(self, server):
+        backend = _backend(server)
+        request = LLMRequest(task=LLMTask.AD_HOC_CHAT, raw_prompt="hi", system_prompt="SKILL BODY")
+        response = backend.send_request(request)
+        assert response.success and response.assistant_message == "hello from v2"
+        assert _calls("POST", "/ses_1/model") == [{"model": {"id": "m", "providerID": "fake"}}]
+        rules = _calls("PATCH", "/ses_1")[0]["permissions"]
+        assert rules[0] == {"action": "*", "resource": "*", "effect": "deny"}
+        allowed = {r["action"] for r in rules[1:]}
+        assert "pdf_tools_read_rule" in allowed and "webfetch" not in allowed and "bash" not in allowed
+        assert _calls("PUT", "/instructions/entries/skill") == [{"value": "SKILL BODY"}]
+        assert _calls("POST", "/ses_1/prompt") == [{"text": "hi"}]
+        assert _calls("POST", "/ses_1/wait") == [None]
+
+    def test_a_turn_without_skill_text_removes_the_entry(self, server):
+        backend = _backend(server, model=None)
+        backend.send_request(LLMRequest(task=LLMTask.AD_HOC_CHAT, raw_prompt="hi"))
+        assert [m for m, path, _ in _MockV2.calls if path.endswith("/entries/skill")] == ["DELETE"]
+        assert not _calls("POST", "/model")  # no model set: the session keeps the server's
+
+    def test_files_go_as_data_uris(self, server, tmp_path):
+        rules = tmp_path / "rules.txt"
+        rules.write_text("RULES")
+        backend = _backend(server)
+        backend.send_request(LLMRequest(task=LLMTask.AD_HOC_CHAT, raw_prompt="hi", attachments=[rules]))
+        (prompt,) = _calls("POST", "/prompt")
+        assert prompt["files"] == [{"uri": "data:text/plain;base64,UlVMRVM=", "name": "rules.txt"}]
+
+    def test_the_reply_s_tokens_peak_over_the_turn(self, server):
+        response = _backend(server).send_request(LLMRequest(task=LLMTask.AD_HOC_CHAT, raw_prompt="hi"))
+        assert (response.prompt_tokens, response.completion_tokens) == (900, 1)
+        assert response.thinking_content == "thought"
+
+    @pytest.mark.parametrize("streaming", [False, True])
+    def test_a_failed_turn_never_returns_the_previous_reply(self, server, streaming):
+        _MockV2.messages = [  # as measured: the failed run, then an empty one the prompt woke
+            {"type": "idle", "outcome": "succeeded"},
+            {"type": "idle", "outcome": "failed", "error": {"type": "provider.no-route", "message": "Model unavailable: fake/nope"}},
+            {"type": "user", "text": "again"},
+        ] + _GOOD_TURN
+        _MockV2.events = [_event("session.execution.failed")]
+        backend = _backend(server)
+        send = backend.send_request_streaming if streaming else backend.send_request
+        response = send(LLMRequest(task=LLMTask.AD_HOC_CHAT, raw_prompt="again"))
+        assert not response.success
+        assert response.error_message == "Model unavailable: fake/nope"
+
+    def test_an_interrupted_turn_is_an_aborted_request(self, server):
+        _MockV2.messages = [{"type": "idle", "outcome": "interrupted"}, {"type": "user", "text": "x"}] + _GOOD_TURN
+        response = _backend(server).send_request(LLMRequest(task=LLMTask.AD_HOC_CHAT, raw_prompt="x"))
+        assert response.error_message == "Request was aborted"
+
+    def test_a_turn_with_no_reply_of_its_own_never_shows_the_previous_one(self, server):
+        _MockV2.messages = [{"type": "idle", "outcome": "succeeded"}, {"type": "user", "text": "x"}] + _GOOD_TURN
+        response = _backend(server).send_request(LLMRequest(task=LLMTask.AD_HOC_CHAT, raw_prompt="x"))
+        assert "hello from v2" not in (response.assistant_message or "")
+        assert api_v2.reply_text(_MockV2.messages) == ""
+
+    def test_a_lost_session_is_minted_again_once_with_the_conversation(self, server):
+        backend = _backend(server)
+        _MockV2.gone = {"ses_1"}
+        request = LLMRequest(task=LLMTask.AD_HOC_CHAT, raw_prompt="next", conversation_preamble="SO FAR")
+        response = backend.send_request(request)
+        assert response.success and response.session_rehydrated
+        assert backend._session_id == "ses_2"
+        assert _calls("POST", "/ses_2/prompt") == [{"text": "SO FAR\n\nnext"}]
+
+
+class TestStreaming:
+    def test_deltas_of_our_session_reach_the_callbacks_until_its_run_ends(self, server):
+        _MockV2.events = [
+            _event("session.text.delta", sid="ses_other", delta="NOT OURS"),
+            _event("session.reasoning.delta", delta="thinking"),
+            _event("session.text.delta", delta="hello"),
+            _event("session.text.delta", delta=" from v2"),
+            _event("session.execution.succeeded"),
+            _event("session.text.delta", delta="AFTER THE END"),
+        ]
+        text, thinking = [], []
+        response = _backend(server).send_request_streaming(
+            LLMRequest(task=LLMTask.AD_HOC_CHAT, raw_prompt="hi"),
+            thinking_callback=thinking.append,
+            text_callback=text.append,
+        )
+        assert text == ["hello", " from v2"] and thinking == ["thinking"]
+        assert response.success and response.assistant_message == "hello from v2"
+        assert _calls("POST", "/ses_1/prompt") == [{"text": "hi"}]
+        assert _calls("POST", "/ses_1/wait") == [None]  # its idle item is written after the run's end
+
+    def test_a_silent_stream_is_flagged_timed_out(self, server):
+        _MockV2.event_stall = 1.5
+        backend = _backend(server, request_timeout=0.3)
+        response = backend.send_request_streaming(LLMRequest(task=LLMTask.AD_HOC_CHAT, raw_prompt="hi"))
+        assert not response.success and response.timed_out
+
+
+class TestSessionCalls:
+    def test_cancel_interrupts_the_session(self, server):
+        _backend(server).cancel()
+        assert _calls("POST", "/ses_1/interrupt") == [None]
+
+    def test_compact_sends_the_body_v2_requires(self, server):
+        assert _backend(server).compact() is True
+
+    @pytest.mark.parametrize("model, window", [("fake/m", 64000), (None, 8000), ("fake/unknown", None)])
+    def test_the_context_window_comes_from_the_model_list(self, server, model, window):
+        assert _backend(server, model=model).get_context_window() == window

@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Optional, Callable
 from dataclasses import dataclass
 
+from . import api_v2
 from .backend_base import LLMBackend, LLMRequest, LLMResponse, LLMTask
 from .lifecycle import RemoteServerLifecycle, ServerLifecycle, ServerUnavailable
 
@@ -110,6 +111,15 @@ class OpenCodeConfig:
     # _build_message_body to force every non-active skill tool to an explicit
     # False (OpenCode's tool override is additive).
     skill_tools: dict = None
+
+    # The server's API: 1 (OpenCode 1.x) or 2 (OpenCode 2.x, everything under /api, see
+    # api_v2). Read at start(); the host that launches the server sets it from
+    # ``opencode --version`` (api_v2.api_version). 1 for a host that does not.
+    api_version: int = 1
+
+    # The Basic-auth password a v2 server was launched with (OPENCODE_SERVER_PASSWORD); a
+    # v2 server answers nothing under /api without it. Unused on v1.
+    server_password: Optional[str] = None
 
     # Per-process HMAC secret signing the run_skill chain-token. Minted ONCE in
     # main_window._prewarm_server and carried on this shared OpenCodeConfig to both
@@ -211,6 +221,9 @@ class OpenCodeBackend(LLMBackend):
             self.config.server_url
         )
         self._session_id: Optional[str] = None
+        # The v2 adapter when the server speaks OpenCode's v2 API (chosen at start()), else
+        # None: every wire method then takes its v1 path, unchanged.
+        self._v2: Optional[api_v2.V2Server] = None
         # Cached real context window for the active model (fetched once from the
         # running server's /config + /config/providers). ``None`` = not yet
         # resolved or unavailable; the readout falls back to the static setting.
@@ -254,6 +267,11 @@ class OpenCodeBackend(LLMBackend):
             except ServerUnavailable as e:
                 log.error(f"OpenCode server unavailable: {e}")
                 return False
+            self._v2 = (
+                api_v2.V2Server(self._base_url, self.config.server_password)
+                if self.config.api_version == 2
+                else None
+            )
             self._session_id = self._create_session()
             if self._session_id is None:
                 log.error("Failed to create session")
@@ -265,6 +283,12 @@ class OpenCodeBackend(LLMBackend):
     def _create_session(self) -> Optional[str]:
         """Create a new session and return session ID."""
         log.debug("Creating new session...")
+        if self._v2 is not None:
+            try:
+                return self._v2.create_session("LLM Workflow Editor")
+            except requests.exceptions.RequestException as e:
+                log.error(f"Failed to create session: {e}")
+                return None
         try:
             response = requests.post(
                 f"{self._base_url()}/session",
@@ -315,15 +339,16 @@ class OpenCodeBackend(LLMBackend):
     @staticmethod
     def _is_session_not_found(response) -> bool:
         """True iff a response is OpenCode's 'session lost' signal: HTTP 404 whose
-        JSON body name == 'NotFoundError'. Distinguishes a lost session (mint +
+        JSON body name == 'NotFoundError' (v2: _tag == 'SessionNotFoundError'). Distinguishes a lost session (mint +
         replay) from server-down (a RequestException, never a 404) and from a
         model error (200 with an error body)."""
         if getattr(response, "status_code", None) != 404:
             return False
         try:
-            return (response.json() or {}).get("name") == "NotFoundError"
+            body = response.json() or {}
         except (ValueError, AttributeError):
             return False
+        return body.get("name") == "NotFoundError" or body.get("_tag") == "SessionNotFoundError"
 
     def _rehydrate_session(self) -> bool:
         """Mint a FRESH server-side session after the old one was lost; return
@@ -350,6 +375,14 @@ class OpenCodeBackend(LLMBackend):
         if not self._running or self._session_id is None:
             log.debug("compact: no running server / session")
             return False
+        if self._v2 is not None:
+            try:
+                self._v2.compact(self._session_id, self.config.request_timeout)
+                log.info(f"Compacted session {self._session_id}")
+                return True
+            except requests.exceptions.RequestException as e:
+                log.warning(f"compact request failed: {e}")
+                return False
         try:
             response = requests.post(
                 f"{self._base_url()}/api/session/{self._session_id}/compact",
@@ -384,7 +417,12 @@ class OpenCodeBackend(LLMBackend):
         """
         self._cancel_requested = True
         # Try to abort the running session on the server
-        if self._running and self._session_id:
+        if self._running and self._session_id and self._v2 is not None:
+            try:
+                self._v2.interrupt(self._session_id)
+            except requests.exceptions.RequestException:
+                log.debug("Failed to send the interrupt (server may be busy)")
+        elif self._running and self._session_id:
             try:
                 requests.post(
                     f"{self._base_url()}/session/{self._session_id}/abort",
@@ -470,6 +508,8 @@ class OpenCodeBackend(LLMBackend):
 
             # Build request body (shared with the sync path).
             body = self._build_message_body(prompt, request)
+            if self._v2 is not None:
+                return self._v2_streaming(body, request, thinking_callback, text_callback)
 
             session_id = self._session_id
             
@@ -631,15 +671,7 @@ class OpenCodeBackend(LLMBackend):
             # the model/backend is unresponsive. Surface a clear error rather than
             # leaving the chat stuck on "Thinking…" forever.
             log.warning(f"Streaming: SSE stalled/failed ({e}); treating as timeout")
-            return LLMResponse(
-                success=False,
-                error_message=(
-                    f"The model did not respond within "
-                    f"{int(self.config.request_timeout)}s — check that the model "
-                    f"server is reachable."
-                ),
-                timed_out=True,
-            )
+            return self._stalled()
         finally:
             try:
                 sse_response.close()
@@ -661,6 +693,92 @@ class OpenCodeBackend(LLMBackend):
         # 4. Fetch the final complete response via GET /session/{id}/message
         return self._fetch_final_response(session_id, request, accumulated_thinking)
     
+    def _v2_streaming(
+        self,
+        body: dict,
+        request: LLMRequest,
+        thinking_callback: Optional[Callable[[str], None]],
+        text_callback: Optional[Callable[[str], None]],
+    ) -> LLMResponse:
+        """The streaming send on a v2 server: the event stream is opened first (no early
+        event missed), the session given the turn's model, tools and skill text, the prompt
+        queued; then the text and reasoning deltas of OUR session go to the callbacks until its
+        run ends (``session.execution.succeeded``, ``failed`` or ``interrupted``), and the reply
+        is read from its messages, as on v1."""
+        session_id = self._session_id
+        thinking: list = []
+        events = self._v2.events(timeout=(5, self.config.request_timeout))
+        try:
+            self._v2.prepare(session_id, body)
+            self._v2.prompt(session_id, body)
+            try:
+                for event in api_v2.read_events(events):
+                    if self._cancel_requested:
+                        break
+                    self._lifecycle.heard()  # the server answers, whatever its health endpoint says
+                    data = event.get("data") or {}
+                    if data.get("sessionID") != session_id:
+                        continue
+                    kind = event.get("type", "")
+                    if kind == "session.text.delta" and text_callback:
+                        text_callback(data.get("delta", ""))
+                    elif kind == "session.reasoning.delta":
+                        thinking.append(data.get("delta", ""))
+                        if thinking_callback:
+                            thinking_callback(thinking[-1])
+                    elif kind.startswith("session.execution.") and kind != "session.execution.started":
+                        break
+            except requests.exceptions.RequestException as e:
+                log.warning(f"Streaming: SSE stalled/failed ({e}); treating as timeout")
+                return self._stalled()
+        finally:
+            events.close()
+        if self._cancel_requested:
+            return LLMResponse(success=False, error_message="Request cancelled")
+        self._v2.wait(session_id, self.config.request_timeout)
+        return self._v2_final_response(session_id, request, body, thinking)
+
+    def _v2_final_response(self, session_id: str, request: LLMRequest, body: dict,
+                           thinking: Optional[list] = None) -> LLMResponse:
+        """The reply of the v2 turn that just ended in *session_id*: its failure when it did
+        not succeed (the provider's error, read like v1's), else its last assistant message."""
+        messages = api_v2.last_turn(self._v2.messages(session_id))
+        failure = api_v2.turn_failure(messages, body.get("model"))
+        if failure is not None:
+            return _assistant_failure(failure)
+        return self._final_response(
+            [api_v2.as_v1_message(m) for m in reversed(messages)], request, thinking
+        )
+
+    def _v2_send(self, prompt: str, request: LLMRequest) -> LLMResponse:
+        """The blocking send on a v2 server: the turn queued, waited for, then read. A lost
+        session is minted again once and the conversation replayed, as on v1
+        (:meth:`_send_via_api`)."""
+        rehydrated = False
+        body = self._build_message_body(prompt, request)
+        try:
+            try:
+                self._v2.turn(self._session_id, body, self.config.request_timeout)
+            except requests.exceptions.HTTPError as e:
+                if not (self._is_session_not_found(e.response) and request.conversation_preamble):
+                    raise
+                preamble = request.conversation_preamble
+                request.conversation_preamble = None  # consume -> single-shot
+                if not self._rehydrate_session():
+                    raise
+                rehydrated = True
+                body = self._build_message_body(f"{preamble}\n\n{prompt}", request)
+                self._v2.turn(self._session_id, body, self.config.request_timeout)
+            response = self._v2_final_response(self._session_id, request, body)
+        except requests.exceptions.Timeout:
+            return LLMResponse(success=False, error_message="Request timed out", timed_out=True,
+                               session_rehydrated=rehydrated)
+        except requests.exceptions.RequestException as e:
+            return LLMResponse(success=False, error_message=f"Request failed: {str(e)}",
+                               session_rehydrated=rehydrated)
+        response.session_rehydrated = rehydrated
+        return response
+
     def _process_sse_event(
         self,
         event_json: dict,
@@ -811,68 +929,86 @@ class OpenCodeBackend(LLMBackend):
                     error_message=f"Failed to fetch final response: {response.status_code}",
                 )
             
-            messages = response.json()
-            
-            if not messages:
-                return LLMResponse(
-                    success=False,
-                    error_message="No messages returned after streaming",
-                )
-            
-            # Find the last assistant message
-            last_assistant = None
-            for msg in reversed(messages):
-                info = msg.get("info", {})
-                if info.get("role") == "assistant":
-                    last_assistant = msg
-                    break
-            
-            if not last_assistant:
-                return LLMResponse(
-                    success=False,
-                    error_message="No assistant message found after streaming",
-                )
-            
-            # Format as the same JSON structure that _send_via_api returns
-            raw_response = json.dumps(last_assistant)
-            
-            log.debug(f"Streaming: fetched final response, length={len(raw_response)}")
-            
-            failure = _assistant_failure(last_assistant.get("info"))
-            if failure is not None:
-                return failure
+            return self._final_response(response.json(), request, accumulated_thinking)
 
-            # Parse through the standard response parser
-            llm_response = self._response_parser.parse(
-                raw_response, request.task, plain_text=request.raw_prompt is not None
-            )
-            
-            # If the parser didn't find thinking content, use the
-            # accumulated thinking from SSE streaming
-            if not llm_response.thinking_content and accumulated_thinking:
-                llm_response.thinking_content = "".join(accumulated_thinking)
-            
-            # Extract token usage. Use the PEAK across the whole agentic turn
-            # (not just last_assistant): a tool turn's full prompt context can
-            # land on an intermediate tool-call message when the provider
-            # doesn't report it under cache.read on the final stop message.
-            try:
-                prompt_tokens, completion_tokens, total_tokens = self._turn_peak_token_usage(
-                    messages, last_assistant
-                )
-                llm_response.prompt_tokens = prompt_tokens
-                llm_response.completion_tokens = completion_tokens
-                llm_response.total_tokens = total_tokens
-            except (KeyError, TypeError) as e:
-                log.warning(f"Failed to extract token usage from streaming response: {e}")
-            
-            return llm_response
-            
         except requests.exceptions.RequestException as e:
             return LLMResponse(
                 success=False,
                 error_message=f"Failed to fetch final response: {str(e)}",
             )
+
+    def _final_response(self, messages: list, request: LLMRequest,
+                        accumulated_thinking: Optional[list] = None) -> LLMResponse:
+        """The reply of the turn that just ended, from the session's last *messages* (v1's
+        ``{"info", "parts"}`` shape, oldest first): its last assistant message parsed, its
+        thinking (else the *accumulated_thinking* streamed), its turn-peak token usage."""
+        if not messages:
+            return LLMResponse(
+                success=False,
+                error_message="No messages returned after streaming",
+            )
+        # Find the last assistant message
+        last_assistant = None
+        for msg in reversed(messages):
+            info = msg.get("info", {})
+            if info.get("role") == "assistant":
+                last_assistant = msg
+                break
+        
+        if not last_assistant:
+            return LLMResponse(
+                success=False,
+                error_message="No assistant message found after streaming",
+            )
+        
+        # Format as the same JSON structure that _send_via_api returns
+        raw_response = json.dumps(last_assistant)
+        
+        log.debug(f"Streaming: fetched final response, length={len(raw_response)}")
+        
+        failure = _assistant_failure(last_assistant.get("info"))
+        if failure is not None:
+            return failure
+
+        # Parse through the standard response parser
+        llm_response = self._response_parser.parse(
+            raw_response, request.task, plain_text=request.raw_prompt is not None
+        )
+        
+        # If the parser didn't find thinking content, use the
+        # accumulated thinking from SSE streaming
+        if not llm_response.thinking_content and accumulated_thinking:
+            llm_response.thinking_content = "".join(accumulated_thinking)
+        
+        # Extract token usage. Use the PEAK across the whole agentic turn
+        # (not just last_assistant): a tool turn's full prompt context can
+        # land on an intermediate tool-call message when the provider
+        # doesn't report it under cache.read on the final stop message.
+        try:
+            prompt_tokens, completion_tokens, total_tokens = self._turn_peak_token_usage(
+                messages, last_assistant
+            )
+            llm_response.prompt_tokens = prompt_tokens
+            llm_response.completion_tokens = completion_tokens
+            llm_response.total_tokens = total_tokens
+        except (KeyError, TypeError) as e:
+            log.warning(f"Failed to extract token usage from streaming response: {e}")
+        
+        return llm_response
+
+    def _stalled(self) -> LLMResponse:
+        """No data on the reply's stream within the read timeout (or the stream broke): the
+        model or its server is unresponsive. Said clearly rather than leaving the chat stuck
+        on "Thinking…" forever."""
+        return LLMResponse(
+            success=False,
+            error_message=(
+                f"The model did not respond within "
+                f"{int(self.config.request_timeout)}s — check that the model "
+                f"server is reachable."
+            ),
+            timed_out=True,
+        )
     
     def get_context_window(self) -> Optional[int]:
         """The active model's REAL context window (tokens), from the server.
@@ -886,6 +1022,14 @@ class OpenCodeBackend(LLMBackend):
         """
         if self._context_window is not None:
             return self._context_window
+        if self._v2 is not None:
+            try:
+                window = self._v2.context_window(self.config.model)
+            except (requests.exceptions.RequestException, ValueError, KeyError) as e:
+                log.debug(f"get_context_window: could not resolve model window: {e}")
+                return None
+            self._context_window = window
+            return window
         try:
             model_str = self.config.model
             if not model_str:
@@ -1019,6 +1163,8 @@ class OpenCodeBackend(LLMBackend):
 
     def _send_via_api(self, prompt: str, request: LLMRequest) -> LLMResponse:
         """Send request via HTTP API."""
+        if self._v2 is not None:
+            return self._v2_send(prompt, request)
         try:
             body = self._build_message_body(prompt, request)
 
