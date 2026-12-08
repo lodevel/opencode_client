@@ -17,7 +17,7 @@ import logging
 import requests
 from pathlib import Path
 from typing import Optional, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from . import api_v2
 from .backend_base import LLMBackend, LLMRequest, LLMResponse, LLMTask
@@ -117,9 +117,9 @@ class OpenCodeConfig:
     # ``opencode --version`` (api_v2.api_version). 1 for a host that does not.
     api_version: int = 1
 
-    # The Basic-auth password a v2 server was launched with (OPENCODE_SERVER_PASSWORD); a
-    # v2 server answers nothing under /api without it. Unused on v1.
-    server_password: Optional[str] = None
+    # The Basic-auth password a v2 server was launched with (OPENCODE_PASSWORD); a v2
+    # server answers nothing under /api without it. Unused on v1. Kept out of repr().
+    server_password: Optional[str] = field(default=None, repr=False)
 
     # Per-process HMAC secret signing the run_skill chain-token. Minted ONCE in
     # main_window._prewarm_server and carried on this shared OpenCodeConfig to both
@@ -272,6 +272,8 @@ class OpenCodeBackend(LLMBackend):
                 if self.config.api_version == 2
                 else None
             )
+            if self._v2 is not None:
+                self._v2.denied = self._v2_denied()
             self._session_id = self._create_session()
             if self._session_id is None:
                 log.error("Failed to create session")
@@ -701,22 +703,33 @@ class OpenCodeBackend(LLMBackend):
         text_callback: Optional[Callable[[str], None]],
     ) -> LLMResponse:
         """The streaming send on a v2 server: the event stream is opened first (no early
-        event missed), the session given the turn's model, tools and skill text, the prompt
-        queued; then the text and reasoning deltas of OUR session go to the callbacks until its
-        run ends (``session.execution.succeeded``, ``failed`` or ``interrupted``), and the reply
-        is read from its messages, as on v1."""
+        event missed), the turn asked (:meth:`_v2_ask`); then the text and reasoning deltas of
+        OUR session go to the callbacks until its run ends (``session.execution.succeeded``,
+        ``failed`` or ``interrupted``), and the reply is read from its messages, as on v1.
+
+        One deadline, the request timeout, bounds the whole turn: the server's heartbeat
+        every 15 s keeps the socket alive, so a turn that never ends is caught by the
+        deadline, checked at every line; it is then interrupted and said timed out. A lost
+        session falls back to the blocking send, which mints it again once (as v1 does)."""
         session_id = self._session_id
+        deadline = time.monotonic() + self.config.request_timeout
         thinking: list = []
         events = self._v2.events(timeout=(5, self.config.request_timeout))
         try:
-            self._v2.prepare(session_id, body)
-            self._v2.prompt(session_id, body)
+            try:
+                if not self._v2_ask(session_id, body):
+                    return LLMResponse(success=False, error_message="Request cancelled")
+            except requests.exceptions.HTTPError as e:
+                if not self._is_session_not_found(e.response):
+                    raise
+                events.close()
+                return self.send_request(request)
             try:
                 for event in api_v2.read_events(events):
-                    if self._cancel_requested:
+                    if self._cancel_requested or time.monotonic() > deadline:
                         break
                     self._lifecycle.heard()  # the server answers, whatever its health endpoint says
-                    data = event.get("data") or {}
+                    data = (event or {}).get("data") or {}
                     if data.get("sessionID") != session_id:
                         continue
                     kind = event.get("type", "")
@@ -730,13 +743,56 @@ class OpenCodeBackend(LLMBackend):
                         break
             except requests.exceptions.RequestException as e:
                 log.warning(f"Streaming: SSE stalled/failed ({e}); treating as timeout")
+                self._v2_settle(session_id)
                 return self._stalled()
         finally:
             events.close()
         if self._cancel_requested:
+            self._v2_settle(session_id)
             return LLMResponse(success=False, error_message="Request cancelled")
-        self._v2.wait(session_id, self.config.request_timeout)
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise requests.exceptions.Timeout("the turn's deadline passed")
+            self._v2.wait(session_id, remaining)
+        except requests.exceptions.Timeout:
+            log.warning("Streaming: the turn did not end within the request timeout")
+            self._v2_settle(session_id)
+            return self._stalled()
         return self._v2_final_response(session_id, request, body, thinking)
+
+    def _v2_ask(self, session_id: str, body: dict) -> bool:
+        """Give session *session_id* the turn's model, tools and skill text, then queue its
+        prompt; False when a stop came first. A stop arriving while the prompt is admitted
+        may have interrupted nothing yet: the admitted turn is interrupted and waited out, so
+        the session is idle before it is used again."""
+        self._v2.prepare(session_id, body)
+        if self._cancel_requested:
+            return False
+        self._v2.prompt(session_id, body)
+        if self._cancel_requested:
+            self._v2_settle(session_id)
+            return False
+        return True
+
+    def _v2_settle(self, session_id: str) -> None:
+        """Interrupt session *session_id*'s turn and wait until it is idle (best effort: a
+        server that does not answer is left to the health poll)."""
+        try:
+            self._v2.interrupt(session_id)
+            self._v2.wait(session_id, 10)
+        except requests.exceptions.RequestException as e:
+            log.debug(f"Could not settle session {session_id}: {e}")
+
+    def _v2_denied(self) -> set:
+        """The tools the v2 server's configuration denies, which Studio never allows on a
+        session (only web search is asked about: a provider such as aifs denies it). Empty
+        when the configuration cannot be read."""
+        try:
+            return {"websearch"} if self._v2.config_denies("websearch") else set()
+        except (requests.exceptions.RequestException, ValueError) as e:
+            log.warning(f"Could not read the server's configuration: {e}")
+            return set()
 
     def _v2_final_response(self, session_id: str, request: LLMRequest, body: dict,
                            thinking: Optional[list] = None) -> LLMResponse:
@@ -751,14 +807,15 @@ class OpenCodeBackend(LLMBackend):
         )
 
     def _v2_send(self, prompt: str, request: LLMRequest) -> LLMResponse:
-        """The blocking send on a v2 server: the turn queued, waited for, then read. A lost
-        session is minted again once and the conversation replayed, as on v1
-        (:meth:`_send_via_api`)."""
+        """The blocking send on a v2 server: the turn asked (:meth:`_v2_ask`), waited for,
+        then read. A lost session is minted again once and the conversation replayed, as on
+        v1 (:meth:`_send_via_api`). A turn still running at the request timeout is
+        interrupted."""
         rehydrated = False
         body = self._build_message_body(prompt, request)
         try:
             try:
-                self._v2.turn(self._session_id, body, self.config.request_timeout)
+                asked = self._v2_ask(self._session_id, body)
             except requests.exceptions.HTTPError as e:
                 if not (self._is_session_not_found(e.response) and request.conversation_preamble):
                     raise
@@ -768,9 +825,13 @@ class OpenCodeBackend(LLMBackend):
                     raise
                 rehydrated = True
                 body = self._build_message_body(f"{preamble}\n\n{prompt}", request)
-                self._v2.turn(self._session_id, body, self.config.request_timeout)
+                asked = self._v2_ask(self._session_id, body)
+            if not asked:
+                return LLMResponse(success=False, error_message="Request cancelled")
+            self._v2.wait(self._session_id, self.config.request_timeout)
             response = self._v2_final_response(self._session_id, request, body)
         except requests.exceptions.Timeout:
+            self._v2_settle(self._session_id)
             return LLMResponse(success=False, error_message="Request timed out", timed_out=True,
                                session_rehydrated=rehydrated)
         except requests.exceptions.RequestException as e:
@@ -1116,6 +1177,10 @@ class OpenCodeBackend(LLMBackend):
             # available so the LLM can pull the procedure grammar it must write in.
             "pdf_tools_list_rules": True,
             "pdf_tools_read_rule": True,
+            # Listed for OpenCode 2, where an unlisted tool is denied (v1 keeps them on).
+            "pdf_tools_list_functions": True,
+            "pdf_tools_read_function": True,
+            "pdf_tools_search_document": True,
             # Project-data tools ride the per-request project-tools toggle (the
             # project_tools MCP server). Sent explicitly on AND off so the model
             # gets NO project-data access unless the user opts in. OpenCode

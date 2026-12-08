@@ -41,12 +41,17 @@ _GOOD_TURN = [
 
 
 class _MockV2(BaseHTTPRequestHandler):
-    """A v2 server: ``/api/*`` behind Basic auth, every request recorded."""
+    """A v2 server: ``/api/*`` behind Basic auth, every request recorded. The event stream
+    is chunked, as the real server's (a reader gets each chunk as it is sent)."""
+
+    protocol_version = "HTTP/1.1"
 
     calls: list = []
     messages: list = []
     events: list = []
     event_stall = 0.0
+    heartbeats = 0  # ": heartbeat" lines sent 0.2 s apart before the events
+    config: list = []  # GET /api/config: the loaded configuration's sources
     sessions = 0
     gone = set()  # session ids the server no longer knows
 
@@ -81,6 +86,8 @@ class _MockV2(BaseHTTPRequestHandler):
             return self._json(200, {"data": {"id": f"ses_{cls.sessions}"}})
         if path == "/api/event":
             return self._events()
+        if path == "/api/config":
+            return self._json(200, cls.config)
         if path.endswith("/message"):
             return self._json(200, {"data": cls.messages, "cursor": {}})
         if path.endswith("/prompt"):
@@ -95,14 +102,26 @@ class _MockV2(BaseHTTPRequestHandler):
             return self._json(200, {"data": {"id": "d", "providerID": "fake", "limit": {"context": 8000}}})
         return self._json(204)
 
+    def _chunk(self, data: bytes):
+        self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
+        self.wfile.flush()
+
     def _events(self):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
         time.sleep(type(self).event_stall)
-        for event in type(self).events:
-            self.wfile.write(b"data: " + json.dumps(event).encode() + b"\n\n")
-            self.wfile.flush()
+        try:
+            for _ in range(type(self).heartbeats):
+                self._chunk(b": heartbeat\n\n")
+                time.sleep(0.2)
+            for event in type(self).events:
+                self._chunk(b"data: " + json.dumps(event).encode() + b"\n\n")
+            self._chunk(b"")
+        except OSError:
+            pass  # the client stopped reading
+        self.close_connection = True
 
     def do_GET(self):
         self._handle("GET")
@@ -126,6 +145,8 @@ def server():
     _MockV2.messages = list(_GOOD_TURN)
     _MockV2.events = []
     _MockV2.event_stall = 0.0
+    _MockV2.heartbeats = 0
+    _MockV2.config = []
     _MockV2.sessions = 0
     _MockV2.gone = set()
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockV2)
@@ -193,6 +214,8 @@ class TestTurn:
         assert rules[0] == {"action": "*", "resource": "*", "effect": "deny"}
         allowed = {r["action"] for r in rules[1:]}
         assert "pdf_tools_read_rule" in allowed and "webfetch" not in allowed and "bash" not in allowed
+        # v1 keeps an unlisted tool on; v2 denies it, so these are listed
+        assert {"pdf_tools_list_functions", "pdf_tools_read_function", "pdf_tools_search_document"} <= allowed
         assert _calls("PUT", "/instructions/entries/skill") == [{"value": "SKILL BODY"}]
         assert _calls("POST", "/ses_1/prompt") == [{"text": "hi"}]
         assert _calls("POST", "/ses_1/wait") == [None]
@@ -290,3 +313,81 @@ class TestSessionCalls:
     @pytest.mark.parametrize("model, window", [("fake/m", 64000), (None, 8000), ("fake/unknown", None)])
     def test_the_context_window_comes_from_the_model_list(self, server, model, window):
         assert _backend(server, model=model).get_context_window() == window
+
+    def test_unchanged_rules_are_written_once_per_session(self, server):
+        backend = _backend(server)
+        for _ in range(2):
+            backend.send_request(LLMRequest(task=LLMTask.AD_HOC_CHAT, raw_prompt="hi"))
+        assert len(_calls("PATCH", "/ses_1")) == 1
+        backend.send_request(LLMRequest(task=LLMTask.AD_HOC_CHAT, raw_prompt="hi", web_enabled=True))
+        assert len(_calls("PATCH", "/ses_1")) == 2
+
+
+class TestServerConfig:
+    @pytest.mark.parametrize(
+        "source",
+        [
+            {"permissions": [{"action": "websearch", "resource": "*", "effect": "deny"}]},
+            {"permission": {"websearch": "deny"}},  # the v1 form
+        ],
+    )
+    def test_web_search_the_configuration_denies_is_never_allowed(self, server, source):
+        _MockV2.config = [{"type": "wellknown", "info": source}]
+        backend = _backend(server)
+        backend.send_request(LLMRequest(task=LLMTask.AD_HOC_CHAT, raw_prompt="hi", web_enabled=True))
+        allowed = {r["action"] for r in _calls("PATCH", "/ses_1")[0]["permissions"][1:]}
+        assert "webfetch" in allowed and "websearch" not in allowed
+
+    def test_web_search_is_allowed_when_nothing_denies_it(self, server):
+        _MockV2.config = [{"type": "document", "info": {"websearch": {"provider": "random"}}}]
+        backend = _backend(server)
+        backend.send_request(LLMRequest(task=LLMTask.AD_HOC_CHAT, raw_prompt="hi", web_enabled=True))
+        allowed = {r["action"] for r in _calls("PATCH", "/ses_1")[0]["permissions"][1:]}
+        assert {"webfetch", "websearch"} <= allowed
+
+
+class TestStopsAndDeadlines:
+    def test_a_turn_heard_only_by_heartbeats_ends_at_its_deadline(self, server):
+        _MockV2.heartbeats = 15  # 3 s of heartbeats, no event: each one resets the socket timeout
+        backend = _backend(server, request_timeout=0.6)
+        started = time.monotonic()
+        response = backend.send_request_streaming(LLMRequest(task=LLMTask.AD_HOC_CHAT, raw_prompt="hi"))
+        assert not response.success and response.timed_out
+        assert time.monotonic() - started < 2.5
+        assert _calls("POST", "/ses_1/interrupt") == [None]
+
+    @pytest.mark.parametrize("streaming", [False, True])
+    def test_a_stop_before_the_prompt_sends_none(self, server, monkeypatch, streaming):
+        backend = _backend(server)
+        prepare = api_v2.V2Server.prepare
+        monkeypatch.setattr(api_v2.V2Server, "prepare", lambda *a: (prepare(*a), backend.cancel()))
+        send = backend.send_request_streaming if streaming else backend.send_request
+        response = send(LLMRequest(task=LLMTask.AD_HOC_CHAT, raw_prompt="hi"))
+        assert response.error_message == "Request cancelled"
+        assert not _calls("POST", "/prompt")
+
+    @pytest.mark.parametrize("streaming", [False, True])
+    def test_a_stop_while_the_prompt_is_admitted_interrupts_and_waits_out_the_turn(
+        self, server, monkeypatch, streaming
+    ):
+        backend = _backend(server)
+        prompt = api_v2.V2Server.prompt
+        # the stop's own interrupt lands first, before the turn exists
+        monkeypatch.setattr(api_v2.V2Server, "prompt", lambda *a: (backend.cancel(), prompt(*a)))
+        send = backend.send_request_streaming if streaming else backend.send_request
+        response = send(LLMRequest(task=LLMTask.AD_HOC_CHAT, raw_prompt="hi"))
+        assert response.error_message == "Request cancelled"
+        after = [(m, p) for m, p, _ in _MockV2.calls][-3:]
+        assert after == [
+            ("POST", "/api/session/ses_1/prompt"),
+            ("POST", "/api/session/ses_1/interrupt"),
+            ("POST", "/api/experimental/session/ses_1/wait"),
+        ]
+
+    def test_a_session_lost_while_streaming_is_rebuilt_once_by_the_blocking_send(self, server):
+        backend = _backend(server)
+        _MockV2.gone = {"ses_1"}
+        request = LLMRequest(task=LLMTask.AD_HOC_CHAT, raw_prompt="next", conversation_preamble="SO FAR")
+        response = backend.send_request_streaming(request)
+        assert response.success and response.session_rehydrated
+        assert _calls("POST", "/ses_2/prompt") == [{"text": "SO FAR\n\nnext"}]

@@ -15,7 +15,8 @@ versions alike:
 * a v2 message is read in the v1 shape (:func:`as_v1_message`).
 
 Every ``/api`` call needs HTTP Basic auth: ``opencode`` and the password the server was
-launched with (``OPENCODE_SERVER_PASSWORD``; without it ``opencode serve`` picks a random one).
+launched with (``OPENCODE_PASSWORD``, which wins over ``OPENCODE_SERVER_PASSWORD``; without
+either ``opencode serve`` picks a random one).
 Measured on 2.4.4-aie.
 """
 
@@ -51,6 +52,23 @@ def permissions(tools: dict) -> list:
     return [{"action": "*", "resource": "*", "effect": "deny"}] + [
         {"action": name, "resource": "*", "effect": "allow"} for name, on in tools.items() if on
     ]
+
+
+def denies(config, action: str) -> bool:
+    """Whether the server's loaded configuration (``GET /api/config``: its sources, a
+    provider's well-known document among them) denies *action* anywhere: a v2 rule
+    ``{"action": action, "effect": "deny"}`` or a v1 ``permission: {action: "deny"}``. A
+    session rule allowing it would win (the session's rules come last), so Studio must not
+    write one (measured)."""
+    if isinstance(config, dict):
+        if config.get("action") == action and config.get("effect") == "deny":
+            return True
+        if config.get(action) == "deny":
+            return True
+        return any(denies(value, action) for value in config.values())
+    if isinstance(config, list):
+        return any(denies(value, action) for value in config)
+    return False
 
 
 def mcp_servers(blocks: dict) -> dict:
@@ -114,12 +132,16 @@ def turn_failure(messages: list, model: Optional[dict]) -> Optional[dict]:
     return {**(model or {}), "error": named}
 
 
-def read_events(response) -> Iterator[dict]:
+def read_events(response) -> Iterator[Optional[dict]]:
     """The events of an open ``GET /api/event`` stream (``data: {json}`` lines), each as it
-    arrives. Lines are read as raw bytes and decoded as UTF-8 (requests would guess
-    ISO-8859-1 for a text/* body without a charset)."""
+    arrives, and ``None`` for any other line (the server's ``: heartbeat`` every 15 s, the
+    blank line ending an event): the reader gets control back even when no event comes.
+    Lines are read as raw bytes and decoded as UTF-8 (requests would guess ISO-8859-1 for a
+    text/* body without a charset)."""
     for line in response.iter_lines(decode_unicode=False):
-        if line and line.startswith(b"data:"):
+        if not (line and line.startswith(b"data:")):
+            yield None
+        else:
             try:
                 yield json.loads(line[5:].decode("utf-8", errors="replace"))
             except ValueError:
@@ -147,6 +169,8 @@ class V2Server:
     def __init__(self, url: Callable[[], str], password: Optional[str]) -> None:
         self._url = url
         self._auth = (USER, password or "")
+        self.denied: set = set()  # tools the server's configuration denies: never allowed here
+        self._applied: dict = {}  # session id -> the permission rules last written to it
 
     def call(self, method: str, path: str, timeout=10, **kwargs) -> requests.Response:
         """One request to the server; an answer that is not 2xx raises ``requests.HTTPError``
@@ -162,18 +186,28 @@ class V2Server:
         return self.call("POST", "/api/session", json={"title": title}).json()["data"]["id"]
 
     def delete_session(self, sid: str) -> None:
+        self._applied.pop(sid, None)
         self.call("DELETE", f"/api/session/{sid}")
+
+    def config_denies(self, action: str) -> bool:
+        """Whether the server's loaded configuration denies *action* (:func:`denies`)."""
+        return denies(self.call("GET", "/api/config").json(), action)
 
     def prepare(self, sid: str, body: dict) -> None:
         """Give session *sid* the model, the tools and the skill text of the v1 message *body*
         (they apply to the whole session, so they are set between turns). Sent at every turn:
-        the server ignores a model, an entry or a removal that changes nothing. No model in
-        *body*: the session keeps its own (a new session: the server's default)."""
+        the server ignores a model, an entry or a removal that changes nothing; the rules are
+        written only when they changed for *sid*. A tool in :attr:`denied` is never allowed.
+        No model in *body*: the session keeps its own (a new session: the server's default)."""
         model = body.get("model")
         if model:
             ref = {"id": model["modelID"], "providerID": model["providerID"]}
             self.call("POST", f"/api/session/{sid}/model", json={"model": ref})
-        self.call("PATCH", f"/api/session/{sid}", json={"permissions": permissions(body.get("tools") or {})})
+        tools = {name: on for name, on in (body.get("tools") or {}).items() if name not in self.denied}
+        rules = permissions(tools)
+        if self._applied.get(sid) != rules:
+            self.call("PATCH", f"/api/session/{sid}", json={"permissions": rules})
+            self._applied[sid] = rules
         path = f"/api/experimental/session/{sid}/instructions/entries/{SKILL_ENTRY}"
         if body.get("system"):
             self.call("PUT", path, json={"value": body["system"]})
