@@ -54,16 +54,31 @@ def permissions(tools: dict) -> list:
     ]
 
 
+def matches(name: str, pattern: str) -> bool:
+    """Whether a permission rule's *pattern* covers *name*, as v2 matches them
+    (``util/wildcard.ts``): ``*`` any run of characters, ``?`` one, and a trailing ``" *"``
+    also matches nothing."""
+    regex = re.escape(pattern.replace("\\", "/")).replace(r"\*", ".*").replace(r"\?", ".")
+    if regex.endswith(r"\ .*"):
+        regex = regex[: -len(r"\ .*")] + "( .*)?"
+    return re.fullmatch(regex, name.replace("\\", "/"), re.S) is not None
+
+
 def denies(config, action: str) -> bool:
     """Whether the server's loaded configuration (``GET /api/config``: its sources, a
-    provider's well-known document among them) denies *action* anywhere: a v2 rule
-    ``{"action": action, "effect": "deny"}`` or a v1 ``permission: {action: "deny"}``. A
+    provider's well-known document among them) has a rule denying *action* anywhere: a v2
+    rule ``{"action": <pattern>, "effect": "deny"}`` or a v1 ``permission: {<pattern>:
+    "deny"}``, the pattern matched as v2 does (:func:`matches`: ``web*`` and ``*`` count). A
     session rule allowing it would win (the session's rules come last), so Studio must not
     write one (measured)."""
     if isinstance(config, dict):
-        if config.get("action") == action and config.get("effect") == "deny":
+        pattern = config.get("action")
+        if isinstance(pattern, str) and config.get("effect") == "deny" and matches(action, pattern):
             return True
-        if config.get(action) == "deny":
+        v1 = config.get("permission")
+        if isinstance(v1, dict) and any(
+            effect == "deny" and matches(action, name) for name, effect in v1.items()
+        ):
             return True
         return any(denies(value, action) for value in config.values())
     if isinstance(config, list):

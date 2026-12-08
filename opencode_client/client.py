@@ -511,7 +511,7 @@ class OpenCodeBackend(LLMBackend):
             # Build request body (shared with the sync path).
             body = self._build_message_body(prompt, request)
             if self._v2 is not None:
-                return self._v2_streaming(body, request, thinking_callback, text_callback)
+                return self._v2_streaming(prompt, body, request, thinking_callback, text_callback)
 
             session_id = self._session_id
             
@@ -697,6 +697,7 @@ class OpenCodeBackend(LLMBackend):
     
     def _v2_streaming(
         self,
+        prompt: str,
         body: dict,
         request: LLMRequest,
         thinking_callback: Optional[Callable[[str], None]],
@@ -710,20 +711,26 @@ class OpenCodeBackend(LLMBackend):
         One deadline, the request timeout, bounds the whole turn: the server's heartbeat
         every 15 s keeps the socket alive, so a turn that never ends is caught by the
         deadline, checked at every line; it is then interrupted and said timed out. A lost
-        session falls back to the blocking send, which mints it again once (as v1 does)."""
+        session falls back to the blocking send (:meth:`_v2_send`, with the turn's stop and
+        what is left of its deadline), which mints it again once (as v1 does)."""
         session_id = self._session_id
         deadline = time.monotonic() + self.config.request_timeout
         thinking: list = []
         events = self._v2.events(timeout=(5, self.config.request_timeout))
         try:
             try:
-                if not self._v2_ask(session_id, body):
+                if not self._v2_ask(session_id, body, deadline):
                     return LLMResponse(success=False, error_message="Request cancelled")
+            except requests.exceptions.Timeout:
+                return self._stalled()  # the deadline passed before the prompt: none posted
             except requests.exceptions.HTTPError as e:
                 if not self._is_session_not_found(e.response):
                     raise
                 events.close()
-                return self.send_request(request)
+                response = self._v2_send(prompt, request, deadline)
+                if self._cancel_requested:
+                    return LLMResponse(success=False, error_message="Request cancelled")
+                return response
             try:
                 for event in api_v2.read_events(events):
                     if self._cancel_requested or time.monotonic() > deadline:
@@ -761,14 +768,17 @@ class OpenCodeBackend(LLMBackend):
             return self._stalled()
         return self._v2_final_response(session_id, request, body, thinking)
 
-    def _v2_ask(self, session_id: str, body: dict) -> bool:
+    def _v2_ask(self, session_id: str, body: dict, deadline: float) -> bool:
         """Give session *session_id* the turn's model, tools and skill text, then queue its
-        prompt; False when a stop came first. A stop arriving while the prompt is admitted
-        may have interrupted nothing yet: the admitted turn is interrupted and waited out, so
-        the session is idle before it is used again."""
+        prompt; False when a stop came first, ``requests.Timeout`` when the turn's *deadline*
+        (``time.monotonic()``) passed first: nothing is posted then. A stop arriving while
+        the prompt is admitted may have interrupted nothing yet: the admitted turn is
+        interrupted and waited out, so the session is idle before it is used again."""
         self._v2.prepare(session_id, body)
         if self._cancel_requested:
             return False
+        if time.monotonic() >= deadline:
+            raise requests.exceptions.Timeout("the turn's deadline passed before its prompt")
         self._v2.prompt(session_id, body)
         if self._cancel_requested:
             self._v2_settle(session_id)
@@ -786,13 +796,14 @@ class OpenCodeBackend(LLMBackend):
 
     def _v2_denied(self) -> set:
         """The tools the v2 server's configuration denies, which Studio never allows on a
-        session (only web search is asked about: a provider such as aifs denies it). Empty
-        when the configuration cannot be read."""
+        session (only web search is asked about: a provider such as aifs denies it). When the
+        configuration cannot be read, web search is taken as denied: no allow is written
+        that could override a deny."""
         try:
             return {"websearch"} if self._v2.config_denies("websearch") else set()
         except (requests.exceptions.RequestException, ValueError) as e:
-            log.warning(f"Could not read the server's configuration: {e}")
-            return set()
+            log.warning(f"Could not read the server's configuration (web search kept off): {e}")
+            return {"websearch"}
 
     def _v2_final_response(self, session_id: str, request: LLMRequest, body: dict,
                            thinking: Optional[list] = None) -> LLMResponse:
@@ -806,29 +817,41 @@ class OpenCodeBackend(LLMBackend):
             [api_v2.as_v1_message(m) for m in reversed(messages)], request, thinking
         )
 
-    def _v2_send(self, prompt: str, request: LLMRequest) -> LLMResponse:
+    def _v2_send(self, prompt: str, request: LLMRequest,
+                 deadline: Optional[float] = None) -> LLMResponse:
         """The blocking send on a v2 server: the turn asked (:meth:`_v2_ask`), waited for,
-        then read. A lost session is minted again once and the conversation replayed, as on
-        v1 (:meth:`_send_via_api`). A turn still running at the request timeout is
-        interrupted."""
+        then read, all before *deadline* (``time.monotonic()``; default: the request timeout
+        from now). A lost session is minted again once and the conversation replayed, as on
+        v1 (:meth:`_send_via_api`), unless a stop came meanwhile. A turn still running at the
+        deadline is interrupted. The turn's stop is never cleared here."""
         rehydrated = False
+        if deadline is None:
+            deadline = time.monotonic() + self.config.request_timeout
         body = self._build_message_body(prompt, request)
+        cancelled = LLMResponse(success=False, error_message="Request cancelled")
         try:
             try:
-                asked = self._v2_ask(self._session_id, body)
+                asked = self._v2_ask(self._session_id, body, deadline)
             except requests.exceptions.HTTPError as e:
                 if not (self._is_session_not_found(e.response) and request.conversation_preamble):
                     raise
+                if self._cancel_requested:
+                    return cancelled
                 preamble = request.conversation_preamble
                 request.conversation_preamble = None  # consume -> single-shot
                 if not self._rehydrate_session():
                     raise
                 rehydrated = True
+                if self._cancel_requested:
+                    return cancelled
                 body = self._build_message_body(f"{preamble}\n\n{prompt}", request)
-                asked = self._v2_ask(self._session_id, body)
+                asked = self._v2_ask(self._session_id, body, deadline)
             if not asked:
-                return LLMResponse(success=False, error_message="Request cancelled")
-            self._v2.wait(self._session_id, self.config.request_timeout)
+                return cancelled
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise requests.exceptions.Timeout("the turn's deadline passed")
+            self._v2.wait(self._session_id, remaining)
             response = self._v2_final_response(self._session_id, request, body)
         except requests.exceptions.Timeout:
             self._v2_settle(self._session_id)

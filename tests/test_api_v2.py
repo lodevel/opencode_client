@@ -87,7 +87,7 @@ class _MockV2(BaseHTTPRequestHandler):
         if path == "/api/event":
             return self._events()
         if path == "/api/config":
-            return self._json(200, cls.config)
+            return self._json(500, {}) if cls.config is None else self._json(200, cls.config)
         if path.endswith("/message"):
             return self._json(200, {"data": cls.messages, "cursor": {}})
         if path.endswith("/prompt"):
@@ -329,6 +329,8 @@ class TestServerConfig:
         [
             {"permissions": [{"action": "websearch", "resource": "*", "effect": "deny"}]},
             {"permission": {"websearch": "deny"}},  # the v1 form
+            {"permissions": [{"action": "web*", "resource": "*", "effect": "deny"}]},
+            {"permission": {"*": "deny"}},  # v2's wildcards
         ],
     )
     def test_web_search_the_configuration_denies_is_never_allowed(self, server, source):
@@ -337,6 +339,20 @@ class TestServerConfig:
         backend.send_request(LLMRequest(task=LLMTask.AD_HOC_CHAT, raw_prompt="hi", web_enabled=True))
         allowed = {r["action"] for r in _calls("PATCH", "/ses_1")[0]["permissions"][1:]}
         assert "webfetch" in allowed and "websearch" not in allowed
+
+    def test_web_search_stays_off_when_the_configuration_cannot_be_read(self, server):
+        _MockV2.config = None  # the server answers 500
+        backend = _backend(server)
+        backend.send_request(LLMRequest(task=LLMTask.AD_HOC_CHAT, raw_prompt="hi", web_enabled=True))
+        allowed = {r["action"] for r in _calls("PATCH", "/ses_1")[0]["permissions"][1:]}
+        assert "webfetch" in allowed and "websearch" not in allowed
+
+    def test_a_rule_for_other_tools_denies_nothing_here(self, server):
+        _MockV2.config = [{"info": {"permission": {"read": {"*": "deny"}, "webfetch": "deny"}}}]
+        backend = _backend(server)
+        backend.send_request(LLMRequest(task=LLMTask.AD_HOC_CHAT, raw_prompt="hi", web_enabled=True))
+        allowed = {r["action"] for r in _calls("PATCH", "/ses_1")[0]["permissions"][1:]}
+        assert "websearch" in allowed
 
     def test_web_search_is_allowed_when_nothing_denies_it(self, server):
         _MockV2.config = [{"type": "document", "info": {"websearch": {"provider": "random"}}}]
@@ -391,3 +407,35 @@ class TestStopsAndDeadlines:
         response = backend.send_request_streaming(request)
         assert response.success and response.session_rehydrated
         assert _calls("POST", "/ses_2/prompt") == [{"text": "SO FAR\n\nnext"}]
+
+    def test_a_stop_during_a_lost_session_s_prepare_replays_nothing(self, server, monkeypatch):
+        backend = _backend(server)
+        _MockV2.gone = {"ses_1"}
+        prepare = api_v2.V2Server.prepare
+        monkeypatch.setattr(api_v2.V2Server, "prepare", lambda *a: (backend.cancel(), prepare(*a)))
+        request = LLMRequest(task=LLMTask.AD_HOC_CHAT, raw_prompt="next", conversation_preamble="SO FAR")
+        response = backend.send_request_streaming(request)
+        assert response.error_message == "Request cancelled"
+        assert _MockV2.sessions == 1 and not _calls("POST", "/prompt")  # none minted, none posted
+
+    @pytest.mark.parametrize("streaming", [False, True])
+    def test_a_deadline_passed_before_the_prompt_posts_none(self, server, monkeypatch, streaming):
+        backend = _backend(server, request_timeout=0.3)
+        prepare = api_v2.V2Server.prepare
+        monkeypatch.setattr(api_v2.V2Server, "prepare", lambda *a: (prepare(*a), time.sleep(0.5)))
+        send = backend.send_request_streaming if streaming else backend.send_request
+        response = send(LLMRequest(task=LLMTask.AD_HOC_CHAT, raw_prompt="hi"))
+        assert not response.success and response.timed_out
+        assert not _calls("POST", "/prompt")
+
+    def test_a_lost_session_s_replay_gets_what_is_left_of_the_turn_s_deadline(self, server, monkeypatch):
+        backend = _backend(server, request_timeout=0.4)
+        _MockV2.gone = {"ses_1"}
+        prepare = api_v2.V2Server.prepare
+        # the first try spends the whole budget before the session turns out lost
+        monkeypatch.setattr(
+            api_v2.V2Server, "prepare", lambda self, sid, body: (time.sleep(0.5) if sid == "ses_1" else None, prepare(self, sid, body))
+        )
+        request = LLMRequest(task=LLMTask.AD_HOC_CHAT, raw_prompt="next", conversation_preamble="SO FAR")
+        response = backend.send_request_streaming(request)
+        assert response.timed_out and not _calls("POST", "/ses_2/prompt")
