@@ -266,6 +266,19 @@ class TestTurn:
         assert backend._session_id == "ses_2"
         assert _calls("POST", "/ses_2/prompt") == [{"text": "SO FAR\n\nnext"}]
 
+    def test_a_lost_session_s_replay_sends_the_rules_again(self, server, tmp_path):
+        pdf = tmp_path / "board.pdf"
+        pdf.write_bytes(b"PDF")
+        backend = _backend(server)
+        _MockV2.gone = {"ses_1"}
+        request = LLMRequest(task=LLMTask.AD_HOC_CHAT, raw_prompt="next", conversation_preamble="SO FAR",
+                             replay_rules="RULES", replay_attachments=[pdf])
+        assert backend.send_request(request).session_rehydrated
+        assert _calls("POST", "/ses_2/prompt") == [{
+            "text": "SO FAR\n\n# Rules\nRULES\n\nnext",
+            "files": [{"uri": "data:application/pdf;base64,UERG", "name": "board.pdf"}],
+        }]
+
 
 class TestStreaming:
     def test_deltas_of_our_session_reach_the_callbacks_until_its_run_ends(self, server):

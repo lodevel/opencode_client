@@ -234,6 +234,11 @@ class LLMRequest:
     # when it must rehydrate a lost server session, then consumes it (sets None)
     # so a re-loss can never loop. None = no replay / rehydration not armed.
     conversation_preamble: Optional[str] = None
+    # The rules the conversation already holds, set when this turn does not send them
+    # (unchanged): their text and files go again only with that replay, as a new session
+    # has never seen them.
+    replay_rules: Optional[str] = None
+    replay_attachments: list[Path] = field(default_factory=list)
 
     # Additional context
     extra_context: dict[str, Any] = field(default_factory=dict)
