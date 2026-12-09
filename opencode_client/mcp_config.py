@@ -121,7 +121,9 @@ def build_run_skill_mcp_block(
     its own port from it at call time, because the port is OS-assigned AFTER this
     config is written), ``--skills-file`` (the JSON ``{skill id: folder}`` map the host
     keeps current, read at call time to resolve a child ``skill_id``), ``--max-depth``,
-    and the HMAC secret via the block ``environment`` (OpenCode delivers it as ``RUN_SKILL_SECRET`` — verified honored).
+    and the HMAC secret via the block ``environment`` as ``RUN_SKILL_SECRET``. OpenCode
+    (in WSL) sets it on the Linux side; WSL interop passes it on to the Windows python
+    only if the block's ``WSLENV`` names it, which the host adds once the block is complete.
     A blank secret makes every call fail-closed. Merge into the master opencode.json's
     ``mcp`` object.
     """
