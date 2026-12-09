@@ -4,7 +4,6 @@ No I/O, no Qt — just the config-dict shapes, so the wiring is fully unit-testa
 taken as given: the host knows where OpenCode runs and spells ``python`` (``command[0]``, which
 OpenCode starts) for it, and the other paths for that interpreter, which reads them.
 """
-
 from __future__ import annotations
 
 
@@ -31,8 +30,8 @@ def build_pdf_tools_mcp_block(
                 documents_dir,
                 "--rules-dir",
                 rules_dir,
-            ]
-            + (["--project-rules-dir", project_rules_dir] if project_rules_dir else []),
+            ] + (["--project-rules-dir", project_rules_dir]
+                 if project_rules_dir else []),
             "enabled": True,
         }
     }
@@ -61,8 +60,7 @@ def build_project_tools_mcp_block(
                 mcp_script,
                 "--odb-tgz",
                 odb_tgz,
-            ]
-            + (["--project-root", project_root] if project_root else []),
+            ] + (["--project-root", project_root] if project_root else []),
             "enabled": True,
         }
     }
@@ -79,21 +77,22 @@ def build_run_skill_mcp_block(
 ) -> dict:
     """Return the ``mcp`` entry for the ``run_skill`` infra server (skill-invokes-skill).
 
-    Mirrors :func:`build_project_tools_mcp_block` but carries the extra host state run_skill needs:
-    ``--server-port-file`` (``{"port": N}``, which the host writes at each server start — the server
-    reads its own port from it at call time, because the port is OS-assigned AFTER this config is
-    written), ``--skills-file`` (the JSON ``{skill id: folder}`` map the host keeps current, read at
-    call time to resolve a child ``skill_id``), ``--max-depth``, and the HMAC secret via the block
-    ``environment`` as ``RUN_SKILL_SECRET`` (a host whose OpenCode starts the interpreter across a
-    boundary adds what carries it across). A blank secret makes every call fail-closed. Merge into
-    the master opencode.json's ``mcp`` object."""
+    Mirrors :func:`build_project_tools_mcp_block` but carries the extra host state
+    run_skill needs: ``--server-port-file`` (``{"port": N}``, which the host writes at
+    each server start — the server reads its own port from it at call time, because the
+    port is OS-assigned AFTER this config is written), ``--skills-file`` (the JSON
+    ``{skill id: folder}`` map the host keeps current, read at call time to resolve a
+    child ``skill_id``), ``--max-depth``,
+    and the HMAC secret via the block ``environment`` as ``RUN_SKILL_SECRET`` (a host whose
+    OpenCode starts the interpreter across a boundary adds what carries it across).
+    A blank secret makes every call fail-closed. Merge into the master opencode.json's
+    ``mcp`` object.
+    """
     cmd = [
         python,
         mcp_script,
-        "--server-port-file",
-        server_port_file,
-        "--max-depth",
-        str(max_depth),
+        "--server-port-file", server_port_file,
+        "--max-depth", str(max_depth),
     ]
     if universe_file:
         cmd += ["--universe-file", universe_file]
