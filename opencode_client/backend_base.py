@@ -244,7 +244,7 @@ class LLMBackend(ABC):
     Abstract base class for LLM backends.
     
     Implementations:
-    - OpenCodeBackend: Uses WSL OpenCode CLI
+    - OpenCodeBackend: Talks to an OpenCode server
     - NoneBackend: Disabled, returns error
     """
     
@@ -464,7 +464,7 @@ class NoneBackend(LLMBackend):
         # NoneBackend doesn't need prompt builder/parser but needs base init
         super().__init__()
         # The reason shown when the user sends a message — e.g. a classified
-        # OpenCode start failure (WSL/opencode missing, port, timeout).
+        # OpenCode start failure (not installed, port, timeout).
         self._reason = reason or self._DEFAULT_REASON
 
     def is_available(self) -> bool:

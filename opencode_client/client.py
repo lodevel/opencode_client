@@ -1,18 +1,15 @@
 """
-OpenCode Backend - LLM backend using WSL OpenCode CLI.
+OpenCode Backend - LLM backend talking to an OpenCode server over its HTTP API.
 
 Uses a persistent OpenCode server for faster responses.
 """
 
 import base64
 import mimetypes
-import os
 import re
-import subprocess
 import threading
 import time
 import json
-import tempfile
 import logging
 import requests
 from pathlib import Path
@@ -24,19 +21,6 @@ from .backend_base import LLMBackend, LLMRequest, LLMResponse, LLMTask
 from .lifecycle import RemoteServerLifecycle, ServerLifecycle, ServerUnavailable
 
 log = logging.getLogger(__name__)
-
-
-def safe_wsl_cwd() -> str:
-    """A Windows directory wsl.exe can always translate to a WSL path (the
-    system drive root, mounted at /mnt/c).
-
-    Used as the cwd for every wsl.exe call: if the editor was launched from a
-    non-translatable drive (e.g. an ``L:\\`` mapped/network drive), wsl.exe
-    inherits that cwd and fails — "wsl: Failed to translate 'L:\\...'" — which
-    degrades the shell so even an installed `opencode` reports "command not
-    found". Anchoring the cwd to the system drive avoids that.
-    """
-    return os.environ.get("SystemDrive", "C:") + "\\"
 
 
 def resolve_context_window(
@@ -73,9 +57,6 @@ def resolve_context_window(
 @dataclass
 class OpenCodeConfig:
     """Configuration for OpenCode backend."""
-    # WSL executable path
-    wsl_path: str = "wsl"
-    
     # OpenCode server settings
     server_port: int = 4096
     server_hostname: str = "127.0.0.1"
@@ -89,10 +70,8 @@ class OpenCodeConfig:
     # real-system-role path (OpenAI/Anthropic) byte-identical.
     fold_system_into_prompt: bool = False
 
-    # Working directory for the spawned `opencode serve` (a Windows path;
-    # wsl.exe translates it). Set to the open project so OpenCode loads THAT
-    # project's opencode.json (its providers/model) instead of the home/global
-    # config. None -> inherit the launching process's cwd.
+    # Working directory for the spawned `opencode serve`, as the host spells it: the
+    # folder of the launch config the host built for it. None -> the host decides.
     working_directory: Optional[str] = None
 
     # Session mode: "persistent" (default) or "oneshot" (future: new session per request)
@@ -190,17 +169,11 @@ def _identifier(value: object) -> str:
 
 class OpenCodeBackend(LLMBackend):
     """
-    LLM backend using WSL OpenCode CLI with persistent server.
-    
-    Startup sequence:
-    1. Start WSL OpenCode server: wsl opencode serve --port 4096
-    2. Wait for server ready
-    3. Keep server running for application lifetime
-    4. On close, terminate WSL process
-    
-    Request sequence:
-    - Use HTTP API: POST to /session/<id>/message
-    - Or use CLI: wsl opencode run --attach --format json
+    LLM backend talking to a persistent OpenCode server over its HTTP API.
+
+    The server's lifetime is its :class:`ServerLifecycle`'s (the host starts and stops it);
+    this backend reads its URL, opens a session and sends each request to it
+    (``POST /session/<id>/message``, or OpenCode 2's ``/api``).
     """
     
     def __init__(self,
@@ -213,7 +186,7 @@ class OpenCodeBackend(LLMBackend):
 
         self.config = config or OpenCodeConfig()
         # The server lifecycle owns HOW an ``opencode serve`` exists behind the
-        # URL (desktop: WSL subprocess; web: native subprocess pool; or a shared
+        # URL (desktop: the host's own subprocess; web: native subprocess pool; or a shared
         # remote). The client only ever reads its URL. Default: a remote handle
         # at the config's host/port (backward-compatible with callers that point
         # this at an already-running server).
@@ -237,7 +210,7 @@ class OpenCodeBackend(LLMBackend):
     
     @property
     def name(self) -> str:
-        return "OpenCode CLI (WSL)"
+        return "OpenCode"
     
     @property
     def is_running(self) -> bool:
@@ -1347,72 +1320,4 @@ class OpenCodeBackend(LLMBackend):
             return LLMResponse(
                 success=False,
                 error_message=f"Request failed: {str(e)}",
-            )
-    
-    def _send_via_cli(self, prompt: str, request: LLMRequest) -> LLMResponse:
-        """Alternative: Send request via CLI (fallback method).
-
-        NOTE: dead path today — both send_request and send_request_streaming go
-        through _send_via_api. It does NOT honour request.web_enabled (the `opencode
-        run` CLI has no per-request tools override), so if it is ever re-wired the
-        web toggle would be silently bypassed.
-        """
-        try:
-            # Write prompt to temp file
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                suffix=".txt",
-                delete=False,
-                encoding="utf-8"
-            ) as f:
-                f.write(prompt)
-                prompt_file = Path(f.name)
-            
-            try:
-                # Build command
-                cmd = [
-                    self.config.wsl_path,
-                    "opencode", "run",
-                    "--attach", self._base_url(),
-                    "--format", "json",
-                    "-f", str(prompt_file),
-                    "Process the attached prompt",
-                ]
-                
-                if self.config.model:
-                    cmd.extend(["-m", self.config.model])
-                
-                # Run command (cwd anchored to a translatable drive)
-                result = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=self.config.request_timeout,
-                    cwd=safe_wsl_cwd(),
-                )
-                
-                if result.returncode != 0:
-                    return LLMResponse(
-                        success=False,
-                        error_message=f"CLI error: {result.stderr}",
-                        raw_response=result.stdout,
-                    )
-                
-                return self._response_parser.parse(
-                    result.stdout, request.task, plain_text=request.raw_prompt is not None
-                )
-                
-            finally:
-                prompt_file.unlink()
-                
-        except subprocess.TimeoutExpired:
-            return LLMResponse(
-                success=False,
-                error_message="Request timed out",
-                timed_out=True,
-            )
-        except Exception as e:
-            return LLMResponse(
-                success=False,
-                error_message=f"CLI request failed: {str(e)}",
             )
