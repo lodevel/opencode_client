@@ -34,17 +34,6 @@ log = logging.getLogger(__name__)
 USER = "opencode"  # the Basic-auth user name of every v2 server
 SKILL_ENTRY = "skill"  # the session instruction entry holding the turn's ``system`` text
 
-_VERSION = re.compile(r"(\d+)\.\d+\.\d+")
-
-
-def api_version(version_text: str) -> int:
-    """The server API (1 or 2) of the OpenCode whose ``opencode --version`` printed
-    *version_text* (``1.19.5``, ``opencode v2.4.4-aie``). Its last version counts: a login
-    shell may print something first."""
-    found = _VERSION.findall(version_text or "")
-    return 2 if found and int(found[-1]) >= 2 else 1
-
-
 def permissions(tools: dict) -> list:
     """The session rules for a v1 ``tools`` on/off dict: everything denied, then each tool
     switched on allowed (v2 applies the last matching rule). An MCP tool's action is

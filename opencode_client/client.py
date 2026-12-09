@@ -114,7 +114,7 @@ class OpenCodeConfig:
 
     # The server's API: 1 (OpenCode 1.x) or 2 (OpenCode 2.x, everything under /api, see
     # api_v2). Read at start(); the host that launches the server sets it from
-    # ``opencode --version`` (api_v2.api_version). 1 for a host that does not.
+    # ``opencode --version``. 1 for a host that does not.
     api_version: int = 1
 
     # The Basic-auth password a v2 server was launched with (OPENCODE_PASSWORD); a v2

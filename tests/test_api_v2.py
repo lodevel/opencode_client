@@ -176,13 +176,6 @@ def _event(kind, sid="ses_1", **data):
 
 
 class TestPureMaps:
-    @pytest.mark.parametrize(
-        "printed, api",
-        [("1.19.5", 1), ("opencode v2.4.4-aie", 2), ("bashrc noise 3.1.0\n1.19.5\n", 1), ("", 1)],
-    )
-    def test_the_version_printed_says_the_api(self, printed, api):
-        assert api_v2.api_version(printed) == api
-
     def test_tools_become_rules_denying_all_but_those_switched_on(self):
         rules = api_v2.permissions({"bash": False, "pdf_tools_read_rule": True, "webfetch": False})
         assert rules == [
