@@ -844,7 +844,7 @@ class OpenCodeBackend(LLMBackend):
                 rehydrated = True
                 if self._cancel_requested:
                     return cancelled
-                body = self._build_message_body(f"{preamble}\n\n{prompt}", request)
+                body = self._build_message_body(self._replay(preamble, prompt, request), request)
                 asked = self._v2_ask(self._session_id, body, deadline)
             if not asked:
                 return cancelled
@@ -1137,6 +1137,15 @@ class OpenCodeBackend(LLMBackend):
             self._context_window = window
         return window
 
+    @staticmethod
+    def _replay(preamble: str, prompt: str, request: LLMRequest) -> str:
+        """The text of a turn replayed into a new session: the conversation so far, the rules
+        the lost session held when *prompt* does not carry them, then *prompt*. Those rules'
+        files join the request's attachments."""
+        request.attachments = [*request.attachments, *request.replay_attachments]
+        rules = f"# Rules\n{request.replay_rules}\n\n" if request.replay_rules else ""
+        return f"{preamble}\n\n{rules}{prompt}"
+
     def _build_message_body(self, prompt: str, request: LLMRequest) -> dict:
         """Build the POST body for ``/session/{id}/message``.
 
@@ -1280,7 +1289,7 @@ class OpenCodeBackend(LLMBackend):
                 if self._rehydrate_session():
                     rehydrated = True
                     body = self._build_message_body(
-                        f"{preamble}\n\n{prompt}", request
+                        self._replay(preamble, prompt, request), request
                     )
                     response = requests.post(
                         f"{self._base_url()}/session/{self._session_id}/message",
