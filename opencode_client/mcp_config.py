@@ -149,7 +149,7 @@ def skill_tool_overrides(active_servers, universe) -> dict:
     stops one skill from seeing another skill's tools).
 
     ``universe`` is ``{server: [tool names]}`` (see
-    :func:`procedo.studio.authoring.tool_folders.build_skill_tools_universe`);
+    :func:`procedo.studio.authoring.tool_folders.skill_tools_universe`);
     ``active_servers`` is the active skill's declared ``mcp_tools`` list. Keys are
     ``f"{server}_{tool}"`` to match OpenCode's ``<server>_<tool>`` namespacing.
     """
