@@ -17,7 +17,7 @@ versions alike:
 Every ``/api`` call needs HTTP Basic auth: ``opencode`` and the password the server was
 launched with (``OPENCODE_PASSWORD``, which wins over ``OPENCODE_SERVER_PASSWORD``; without
 either ``opencode serve`` picks a random one).
-Measured on 2.4.4-aie.
+Measured on 2.4.4.
 """
 
 from __future__ import annotations

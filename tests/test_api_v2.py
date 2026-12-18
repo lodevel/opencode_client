@@ -1,7 +1,7 @@
 """OpenCodeBackend on an OpenCode 2 server (``api_version`` 2, ``api_v2``), against a mock v2
 server: the v1 message body a turn builds becomes the session's model, permissions and skill
 entry, the reply is read back in the v1 shape, and every call carries the server's password.
-The shapes are the ones measured on 2.4.4-aie (notes/opencode_v2/studio_design.md §1)."""
+The shapes are the ones measured on 2.4.4 (notes/opencode_v2/studio_design.md §1)."""
 
 from __future__ import annotations
 
