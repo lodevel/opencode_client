@@ -769,7 +769,7 @@ class OpenCodeBackend(LLMBackend):
 
     def _v2_denied(self) -> set:
         """The tools the v2 server's configuration denies, which Studio never allows on a
-        session (only web search is asked about: a provider such as aifs denies it). When the
+        session (only web search is asked about: some providers deny it). When the
         configuration cannot be read, web search is taken as denied: no allow is written
         that could override a deny."""
         try:
